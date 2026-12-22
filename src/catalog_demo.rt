@@ -1,0 +1,62 @@
+//! Executable catalog tutorial and synthetic stock policy. No ambient authority.
+#![dialect(Rust)]
+
+use crate::catalog::{self, Candidate, Catalog, Context, Record, Scalar, Tool};
+use crate::stock;
+
+pub(super) const INPUT: &str = r#"{"type":"object","properties":{"sku":{"type":"string","minLength":1,"maxLength":32}},"required":["sku"],"additionalProperties":false}"#;
+pub(super) const OUTPUT: &str = r#"{"type":"object","properties":{"units":{"type":"integer","minimum":0}},"required":["units"],"additionalProperties":false}"#;
+
+pub(super) fn lookup() -> Tool<'static> {
+    Tool {
+        key: 7, name: "stock.lookup", policy: "inventory.read",
+        input: INPUT, output: OUTPUT, handler: inventory,
+    }
+}
+
+fn inventory(context: &Context, input: &Record) -> Result<Record, ()> {
+    if context.cancelled() { return Err(()); }
+    assert_eq!(context.tenant, 5);
+    assert_eq!(context.subject, 42);
+    assert_eq!(input.len(), 1);
+    assert_eq!(input[0].0.as_str(), "sku");
+    assert!(matches!(&input[0].1, Scalar::Text(s) if s.as_str() == "A17"));
+    Ok(vec![("units".to_string(), Scalar::Integer(7))])
+}
+
+pub(super) fn host(attempt: u64) -> Context {
+    let context = Context::new(5, 42, attempt, 30);
+    context
+}
+
+// Trusted host policy, independent of method metadata. A17 is the only grant.
+pub(super) fn policy(call: &Candidate<'_>) -> Option<u64> {
+    grant_until(call, 20)
+}
+
+pub(super) fn grant_until(call: &Candidate<'_>, expires: u64) -> Option<u64> {
+    if call.epoch != 1 || call.context.tenant != 5 || call.context.subject != 42
+        || call.policy != "inventory.read" || call.input.len() != 1 { return None; }
+    let (field, value) = &call.input[0];
+    let Scalar::Text(sku) = value else { return None; };
+    let fields = [(field.as_str(), Some(sku.as_str()))];
+    let grant = Some((7, "A17"));
+    if stock::decide_stock(Some(call.key), call.name, &fields, grant) == grant {
+        Some(expires)
+    } else {
+        None
+    }
+}
+
+pub(super) fn snapshot() -> Catalog<'static> {
+    catalog::freeze(1, vec![lookup()], policy).unwrap()
+}
+
+pub(super) fn tutorial() {
+    let catalog = catalog::freeze(1, vec![lookup()], policy).unwrap();
+    assert_eq!(catalog.names(), vec!["stock.lookup"]);
+    assert_eq!(catalog.schemas("stock.lookup"), Some((INPUT, OUTPUT)));
+    let permit = catalog.prepare("stock.lookup", r#"{"sku":"A17"}"#, host(1), 10).unwrap();
+    let output = permit.invoke(11).unwrap();
+    assert_eq!(output, vec![("units".to_string(), Scalar::Integer(7))]);
+}

@@ -1,0 +1,13 @@
+{
+  "name": "prism-mcp-rattle-schema",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "generate": "node generate.mjs --write",
+    "check": "node generate.mjs --check",
+    "compare": "node compare.mjs",
+    "test": "node --test schema.test.mjs && node generate.mjs --check"
+  },
+  "devDependencies": { "typescript": "5.9.3" }
+}

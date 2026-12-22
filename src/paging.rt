@@ -1,0 +1,120 @@
+//! One immutable registry and host identity per driver. Only the current
+//! visible snapshot of each list can own continuation tokens.
+#![dialect(Rust)]
+
+use std::io::Read;
+
+struct Snapshot {
+    method: &'static str,
+    visible: Vec<String>,
+    until: u64,
+    tokens: Vec<(usize, String)>,
+}
+
+pub(super) struct Pages {
+    size: usize,
+    ttl: u64,
+    lifetime: u64,
+    snapshots: Vec<Snapshot>,
+    pub(super) generation: u64,
+}
+
+pub(super) struct Window {
+    pub(super) range: std::ops::Range<usize>,
+    pub(super) next: Option<String>,
+    pub(super) until: u64,
+}
+
+pub(super) enum Failure {
+    Cursor,
+    Entropy,
+}
+
+impl Failure {
+    pub(super) fn reply(&self, id: &str) -> String {
+        match self {
+            Self::Cursor => crate::replies::fault(id, -32602, "Invalid cursor."),
+            Self::Entropy => crate::replies::internal(id),
+        }
+    }
+}
+
+pub(super) fn opaque() -> Result<String, Failure> {
+    let mut bytes = [0u8; 24];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut source| source.read_exact(&mut bytes))
+        .map_err(|_| Failure::Entropy)?;
+    Ok(bytes.iter().map(|b| format!("{:02x}", b)).collect())
+}
+
+impl Pages {
+    pub(super) fn new(size: usize, lifetime: u64, ttl: u64) -> Self {
+        Self { size, lifetime, ttl, generation: 0, snapshots: Vec::new() }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.snapshots.clear();
+        self.generation += 1;
+    }
+
+    pub(super) fn hints(&self, now: u64, until: u64, next: Option<&str>) -> String {
+        let ttl = self.ttl.min(until.saturating_sub(now));
+        let mut fields = format!(r#""ttlMs":{},"cacheScope":"private""#, ttl);
+        if let Some(token) = next {
+            fields.push_str(&format!(r#","nextCursor":{}"#, crate::json::Value::Text(token.to_string()).encode()));
+        }
+        fields
+    }
+
+    pub(super) fn window(
+        &mut self,
+        method: &'static str,
+        visible: Vec<String>,
+        cursor: Option<&str>,
+        now: u64,
+        grant: u64,
+    ) -> Result<Window, Failure> {
+        if self.snapshots.iter().any(|s| s.method == method && s.visible != visible) {
+            self.generation += 1;
+        }
+        self.snapshots.retain(|s| s.until > now && (s.method != method || s.visible == visible));
+        let count = visible.len();
+        if count <= self.size {
+            if cursor.is_some() {
+                return Err(Failure::Cursor);
+            }
+            return Ok(Window { range: 0..count, next: None, until: grant });
+        }
+        let snapshot = match self.snapshots.iter().position(|s| s.method == method) {
+            Some(i) => &mut self.snapshots[i],
+            None => {
+                if cursor.is_some() {
+                    return Err(Failure::Cursor);
+                }
+                self.snapshots.push(Snapshot {
+                    method,
+                    visible,
+                    until: now.saturating_add(self.lifetime),
+                    tokens: Vec::new(),
+                });
+                self.snapshots.last_mut().unwrap()
+            }
+        };
+        snapshot.until = snapshot.until.min(grant);
+        let start = match cursor {
+            None => 0,
+            Some(token) => snapshot.tokens.iter().find(|(_, key)| key == token).ok_or(Failure::Cursor)?.0,
+        };
+        let end = (start + self.size).min(count);
+        let next = if end == count {
+            None
+        } else if let Some((_, key)) = snapshot.tokens.iter().find(|(offset, _)| *offset == end) {
+            Some(key.clone())
+        } else {
+            let key = opaque()?;
+            snapshot.tokens.push((end, key.clone()));
+            Some(key)
+        };
+        Ok(Window { range: start..end, next, until: snapshot.until })
+    }
+}

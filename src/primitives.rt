@@ -1,0 +1,262 @@
+//! Synchronous MCP operations and shared content types.
+#![dialect(Rust)]
+
+use crate::catalog::{Context, Record};
+use crate::{primitive_wire as wire, template};
+
+/// A string map with unique names. Values are never coerced.
+pub type Arguments = Vec<(String, String)>;
+
+/// Capability presence from a modern discovery response.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Features {
+    /// Tools can be listed and called.
+    pub tools: bool,
+    /// Resources and templates can be listed and read.
+    pub resources: bool,
+    /// Prompts can be listed and requested.
+    pub prompts: bool,
+    /// Argument completion is available.
+    pub completions: bool,
+    /// Tool list changes can be requested.
+    pub tool_changes: bool,
+    /// Prompt list changes can be requested.
+    pub prompt_changes: bool,
+    /// Resource list changes can be requested.
+    pub resource_changes: bool,
+    /// Individual resource changes can be requested.
+    pub resource_updates: bool,
+}
+
+/// A named resource or template. The enclosing collection selects the URI field.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Resource {
+    /// Absolute URI or URI template.
+    pub uri: String,
+    /// Display name.
+    pub name: String,
+    /// Optional title, description, mimeType, icons, annotations, size and metadata.
+    pub attributes: Record,
+}
+
+/// A string input accepted by a prompt.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Argument {
+    /// Exact argument name.
+    pub name: String,
+    /// Whether callers must supply this argument.
+    pub required: bool,
+    /// Optional title and description.
+    pub attributes: Record,
+}
+
+/// A named prompt definition.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Prompt {
+    /// Unique prompt name.
+    pub name: String,
+    /// Ordered, distinct argument definitions.
+    pub arguments: Vec<Argument>,
+    /// Optional title, description, icons and metadata.
+    pub attributes: Record,
+}
+
+/// The two mutually exclusive resource encodings.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Body {
+    /// UTF-8 text.
+    Text(String),
+    /// Canonical standard base64.
+    Blob(String),
+}
+
+/// Data returned by a read or embedded in a content block.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Contents {
+    /// Absolute resource URI.
+    pub uri: String,
+    /// Exactly one representation.
+    pub body: Body,
+    /// Optional mimeType and metadata.
+    pub attributes: Record,
+}
+
+/// A content payload. The SDK never loads links, executes text or decodes media.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Content {
+    /// UTF-8 text.
+    Text(String),
+    /// MIME type and base64 image data.
+    Image(String, String),
+    /// MIME type and base64 audio data.
+    Audio(String, String),
+    /// A named link, including optional resource attributes.
+    Link(Resource),
+    /// Inline text or blob resource.
+    Embedded(Contents),
+}
+
+/// One complete content block.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Block {
+    /// The discriminated payload.
+    pub content: Content,
+    /// Optional annotations and metadata. For links use the resource attributes.
+    pub attributes: Record,
+}
+
+/// The role of a prompt message.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Role {
+    /// User message.
+    User,
+    /// Assistant message.
+    Assistant,
+}
+
+/// A prompt message contains one content block.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Message {
+    /// Originating role.
+    pub role: Role,
+    /// One untrusted content block.
+    pub content: Block,
+}
+
+/// The completion namespace is part of the target identity.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Reference {
+    /// Prompt name.
+    Prompt(String),
+    /// Resource URI or template identifier.
+    Resource(String),
+}
+
+/// One synchronous operation. List calls cover a single bounded page.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Operation {
+    /// List visible resources.
+    Resources,
+    /// List visible resource templates.
+    Templates,
+    /// Read a concrete URI.
+    Read(String),
+    /// List visible prompt definitions.
+    Prompts,
+    /// Prompt name and string arguments.
+    Get(String, Arguments),
+    /// Target, argument name, partial value and prior context arguments.
+    Complete(Reference, String, String, Arguments),
+}
+
+/// Typed results. The driver enforces the variant for the submitted operation.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Answer {
+    /// Named concrete resources.
+    Resources(Vec<Resource>),
+    /// Named URI templates.
+    Templates(Vec<Resource>),
+    /// Resource contents bound to the requested URI.
+    Read(Vec<Contents>),
+    /// Prompt definitions.
+    Prompts(Vec<Prompt>),
+    /// Optional description and ordered messages.
+    Prompt(Option<String>, Vec<Message>),
+    /// Up to 100 suggestions, optional total and optional hasMore.
+    Completion(Vec<String>, Option<u64>, Option<bool>),
+}
+
+/// A frozen, host-authorized collection of synchronous MCP operations.
+pub struct Service {
+    pub(super) resources: Vec<Resource>,
+    pub(super) templates: Vec<Resource>,
+    pub(super) prompts: Vec<Prompt>,
+    pub(super) completions: bool,
+    pub(super) authorize: fn(&Context, &Operation, &str) -> Option<u64>,
+    pub(super) handle: fn(&Context, &Operation) -> Result<Answer, ()>,
+}
+
+impl Service {
+    /// Freeze visible definitions and bind one policy and one dispatch callback.
+    ///
+    /// # Arguments
+    /// Direct resources, URI templates, prompts, completion opt-in, authorization and dispatch functions. Policy receives host context, exact operation and registered target. Return an exclusive host expiry or None. Dispatch receives only admitted reads, prompt requests and completions.
+    ///
+    /// # Returns
+    /// An immutable registry. Lists are generated from the same registered definitions.
+    ///
+    /// # Errors
+    /// Reject invalid definitions, duplicate identities, ambiguous template syntax or excess counts.
+    ///
+    /// # MCP
+    /// Enables only the capabilities backed by these registrations.
+    ///
+    /// # Verification
+    /// Exercised by the in-memory and stdio primitive suites.
+    ///
+    /// # Example
+    /// let service = Service::new(resources, templates, prompts, true, authorize, handle).unwrap();
+    pub fn new(
+        mut resources: Vec<Resource>,
+        mut templates: Vec<Resource>,
+        mut prompts: Vec<Prompt>,
+        completions: bool,
+        authorize: fn(&Context, &Operation, &str) -> Option<u64>,
+        handle: fn(&Context, &Operation) -> Result<Answer, ()>,
+    ) -> Result<Self, &'static str> {
+        if resources.is_empty() && templates.is_empty() && prompts.is_empty() {
+            return Err("empty service");
+        }
+        wire::validate_definitions(&resources, &templates, &prompts)?;
+        resources.sort_by(|a, b| a.uri.cmp(&b.uri));
+        templates.sort_by(|a, b| a.uri.cmp(&b.uri));
+        prompts.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(Self { resources, templates, prompts, completions, authorize, handle })
+    }
+}
+
+/// Expand an absolute URI template using string bindings.
+///
+/// # Arguments
+/// A template and unique name/value pairs. Missing variables are omitted.
+///
+/// # Returns
+/// The expanded URI with UTF-8 percent encoding.
+///
+/// # Errors
+/// Invalid syntax, duplicate bindings and size limits return an error.
+///
+/// # MCP
+/// Use with entries from resources/templates/list before resources/read.
+///
+/// # Verification
+/// Tests include reserved characters, Unicode and query variables.
+///
+/// # Example
+/// let uri = primitives::expand("stock://items/{sku}", &args).unwrap();
+pub fn expand(pattern: &str, values: &Arguments) -> Result<String, &'static str> {
+    template::expand(pattern, values)
+}
+
+/// Recover variables from a concrete resource URI.
+///
+/// # Arguments
+/// A registered routing template and an absolute URI.
+///
+/// # Returns
+/// Decoded name/value pairs after an exact canonical round trip.
+///
+/// # Errors
+/// Reject unsupported routing operators, malformed escapes and ambiguous or noncanonical matches.
+///
+/// # MCP
+/// Use these values only under the policy for the complete URI.
+///
+/// # Verification
+/// Tested with the same template used by the peer clients.
+///
+/// # Example
+/// assert_eq!(primitives::bindings("stock://items/{sku}", &uri).unwrap(), args);
+pub fn bindings(pattern: &str, uri: &str) -> Result<Arguments, &'static str> {
+    template::bindings(pattern, uri)
+}

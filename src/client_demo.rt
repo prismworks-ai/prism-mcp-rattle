@@ -1,0 +1,123 @@
+//! Stdio tutorial. The host connects the two processes before entering run.
+#![dialect(Rust)]
+
+use crate::catalog::Scalar;
+use crate::catalog_demo::{INPUT, OUTPUT};
+use crate::client::{Client, Contract, Error, Fetch, Reply};
+
+fn reply(client: &mut Client, id: u64) -> Result<Reply, Error> {
+    let event = client.next_event().unwrap().unwrap();
+    assert_eq!(event.id, id);
+    event.result
+}
+
+fn units(result: Reply, expected: i64) {
+    let Reply::Output(record) = result else { panic!("expected structured output"); };
+    assert_eq!(record, vec![("units".to_string(), Scalar::Integer(expected))]);
+}
+
+fn listed(client: &mut Client, id: u64) -> Vec<Contract> {
+    let Reply::Page(page, next) = reply(client, id).unwrap() else { panic!("expected first page"); };
+    let Reply::Tools(mut tools) = *page else { panic!("expected tools"); };
+    assert_eq!(tools.len(), 1);
+    let Fetch::Pending(id) = client.fetch(next, 15000).unwrap() else { panic!("expected continuation"); };
+    let Reply::Tools(last) = reply(client, id).unwrap() else { panic!("expected final tools"); };
+    assert_eq!(last.len(), 1);
+    tools.extend(last);
+    tools
+}
+
+fn tutorial(client: &mut Client, tool: &Contract) {
+    let input = vec![("sku".to_string(), Scalar::Text("A17".to_string()))];
+    let id = client.call(tool, &input, 5000, true).unwrap();
+    assert!(matches!(reply(client, id), Ok(Reply::Progress(_, _, _))));
+    units(reply(client, id).unwrap(), 7);
+
+    let id = client.discover(5000).unwrap();
+    assert!(matches!(reply(client, id), Ok(Reply::Capabilities(f))
+        if f.tools && f.resources && f.prompts && f.completions));
+    let id = client.list(5000).unwrap();
+    let tools = listed(client, id);
+    assert_eq!(tools.len(), 2);
+    let reserved = tools.iter().find(|t| t.name() == "stock.reserved").unwrap();
+    assert!(tools.iter().any(|t| t.name() == tool.name()));
+    assert!(reserved.schemas().1.is_some());
+    assert!(matches!(client.call_json(reserved, r#"{"sku":17}"#, 5000, false), Err(Error::Input(_))));
+    let id = client.call_json(reserved, r#"{"sku":"B42"}"#, 5000, false).unwrap();
+    units(reply(client, id).unwrap(), 1);
+    let id = client.call_json(tool, r#"{"sku":"B42"}"#, 5000, false).unwrap();
+    assert!(matches!(reply(client, id), Err(Error::Protocol(-32602))));
+    crate::primitive_demo::peer(client);
+    assert!(client.next_event().unwrap().is_none());
+}
+
+// The same seven logical attempts as the independent TypeScript client.
+// The last two must fail locally, before the transport observes a request.
+fn peer(client: &mut Client, discover: bool) {
+    let tools = if discover {
+        let id = client.discover(15000).unwrap();
+        assert!(matches!(reply(client, id), Ok(Reply::Capabilities(f))
+            if f.tools && f.resources && f.prompts && f.completions));
+        let id = client.list(15000).unwrap();
+        listed(client, id)
+    } else {
+        vec![Contract::compile("stock.lookup", INPUT, Some(OUTPUT)).unwrap(),
+             Contract::compile("stock.reserved", INPUT, Some(OUTPUT)).unwrap()]
+    };
+    assert_eq!(tools.len(), 2);
+    let lookup = tools.iter().find(|t| t.name() == "stock.lookup").unwrap();
+    let reserved = tools.iter().find(|t| t.name() == "stock.reserved").unwrap();
+    for (tool, sku, expected) in [(lookup, "A17", 7), (reserved, "A17", 2),
+                                   (reserved, "B42", 1), (lookup, "B42", 0),
+                                   (reserved, "A18", 0)] {
+        assert!(tool.schemas().1.is_some());
+        let input = vec![("sku".to_string(), Scalar::Text(sku.to_string()))];
+        let id = client.call(tool, &input, 15000, false).unwrap();
+        let result = reply(client, id);
+        if expected == 0 {
+            assert!(matches!(result, Err(Error::Protocol(-32602))));
+            eprintln!("protocol -32602");
+        } else {
+            units(result.unwrap(), expected);
+            eprintln!("units {}", expected);
+        }
+    }
+    for tool in [lookup, reserved] {
+        assert!(matches!(client.call_json(tool, r#"{"sku":17}"#, 15000, false), Err(Error::Input(_))));
+        eprintln!("local-input {}", tool.name());
+    }
+    crate::primitive_demo::peer(client);
+    assert!(client.next_event().unwrap().is_none());
+}
+
+pub(super) fn run(mode: &str) {
+    let mut client = Client::stdio().unwrap();
+    if mode == "--client-peer-direct" || mode == "--client-peer-discovery-first" {
+        peer(&mut client, mode == "--client-peer-discovery-first");
+        assert!(client.close().is_empty());
+    } else if mode == "--client-eof" {
+        let id = client.discover(5000).unwrap();
+        assert!(matches!(client.next_event(), Err(Error::Transport)));
+        assert_eq!(client.close(), vec![id]);
+    } else {
+        let tool = Contract::compile("stock.lookup", INPUT, Some(OUTPUT)).unwrap();
+        if mode == "--client" {
+            tutorial(&mut client, &tool);
+        } else {
+            let cancel = mode == "--client-cancel";
+            let timeout = if cancel { 5000 } else { 400 };
+            let id = client.call_json(&tool, r#"{"sku":"A17"}"#, timeout, true).unwrap();
+            assert!(matches!(reply(&mut client, id), Ok(Reply::Progress(_, _, _))));
+            if cancel {
+                assert!(client.cancel(id).unwrap());
+            } else {
+                assert!(matches!(reply(&mut client, id), Err(Error::Timeout)));
+            }
+            // A following round trip must still work on the same connection.
+            let next = client.discover(5000).unwrap();
+            assert!(matches!(reply(&mut client, next), Ok(Reply::Discovered)));
+        }
+        assert!(client.close().is_empty());
+    }
+    eprintln!("{} ok", mode);
+}

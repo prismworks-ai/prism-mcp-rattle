@@ -1,0 +1,93 @@
+//! Generated from docs/schema/schema.ts by tools/schema. Run npm run generate there.
+//! Source SHA-256 862681b71ee6323250ee47741796e6c7503c1649bfdaa303748fb39323028464
+//! Internal request metadata only. No decoding, validation or dispatch.
+#![dialect(Rust)]
+
+pub(super) const REVISION: &str = "2026-07-28";
+
+#[derive(Debug, PartialEq)]
+pub(super) enum Method {
+    Discover,
+    ListTools,
+    CallTool,
+    ListResources,
+    ListResourceTemplates,
+    ReadResource,
+    ListPrompts,
+    GetPrompt,
+    Complete,
+    SubscriptionsListen,
+}
+
+pub(super) struct Descriptor {
+    pub(super) method: Method,
+    pub(super) required: &'static [&'static str],
+    pub(super) optional: &'static [&'static str],
+    pub(super) results: &'static [&'static str],
+}
+
+pub(super) fn describe(name: &str) -> Option<Descriptor> {
+    match name {
+        "server/discover" => Some(Descriptor {
+            method: Method::Discover,
+            required: &["_meta"],
+            optional: &[],
+            results: &["DiscoverResult"],
+        }),
+        "tools/list" => Some(Descriptor {
+            method: Method::ListTools,
+            required: &["_meta"],
+            optional: &["cursor"],
+            results: &["ListToolsResult"],
+        }),
+        "tools/call" => Some(Descriptor {
+            method: Method::CallTool,
+            required: &["_meta", "name"],
+            optional: &["inputResponses", "requestState", "arguments"],
+            results: &["CallToolResult", "InputRequiredResult"],
+        }),
+        "resources/list" => Some(Descriptor {
+            method: Method::ListResources,
+            required: &["_meta"],
+            optional: &["cursor"],
+            results: &["ListResourcesResult"],
+        }),
+        "resources/templates/list" => Some(Descriptor {
+            method: Method::ListResourceTemplates,
+            required: &["_meta"],
+            optional: &["cursor"],
+            results: &["ListResourceTemplatesResult"],
+        }),
+        "resources/read" => Some(Descriptor {
+            method: Method::ReadResource,
+            required: &["_meta", "uri"],
+            optional: &["inputResponses", "requestState"],
+            results: &["ReadResourceResult", "InputRequiredResult"],
+        }),
+        "prompts/list" => Some(Descriptor {
+            method: Method::ListPrompts,
+            required: &["_meta"],
+            optional: &["cursor"],
+            results: &["ListPromptsResult"],
+        }),
+        "prompts/get" => Some(Descriptor {
+            method: Method::GetPrompt,
+            required: &["_meta", "name"],
+            optional: &["inputResponses", "requestState", "arguments"],
+            results: &["GetPromptResult", "InputRequiredResult"],
+        }),
+        "completion/complete" => Some(Descriptor {
+            method: Method::Complete,
+            required: &["_meta", "ref", "argument"],
+            optional: &["context"],
+            results: &["CompleteResult"],
+        }),
+        "subscriptions/listen" => Some(Descriptor {
+            method: Method::SubscriptionsListen,
+            required: &["_meta", "notifications"],
+            optional: &[],
+            results: &["SubscriptionsListenResult"],
+        }),
+        _ => None,
+    }
+}

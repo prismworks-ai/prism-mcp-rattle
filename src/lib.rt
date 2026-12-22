@@ -1,0 +1,38 @@
+//! Prism MCP Rattle research library. Typed catalogs and checked stock admission.
+#![dialect(Rust)]
+
+pub mod interactions;
+mod rounds;
+mod streams;
+mod paging;
+mod cache;
+mod template;
+mod primitive_wire;
+mod primitive_service;
+pub mod primitives;
+mod response;
+mod client_io;
+pub mod client;
+mod deprecated;
+pub mod extensions;
+mod framing;
+mod envelope;
+mod metadata;
+mod wire;
+mod protocol;
+mod replies;
+mod stdio;
+pub mod server;
+mod json;
+mod decimal;
+mod pattern;
+mod unicode_classes;
+mod schema_uri;
+mod schema_rules;
+mod schema_eval;
+pub mod schema;
+pub mod catalog;
+pub mod stock;
+pub mod testing;
+
+use json::MAX_MESSAGE_BYTES;

@@ -1,0 +1,219 @@
+//! Synthetic catalog regression cases. Nothing in this module is a host service.
+#![dialect(Rust)]
+
+use crate::catalog::{self, Candidate, Context, Error, Record, Scalar, SchemaError, Tool};
+use crate::catalog_demo::{host, lookup, policy, snapshot};
+
+const GOOD: &str = r#"{"sku":"A17"}"#;
+const EMPTY: &str = r#"{"type":"object","additionalProperties":false}"#;
+const QUANTITY: &str = r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"qty":{"type":"integer","minimum":-2,"maximum":5},"urgent":{"type":"boolean"}},"required":["qty"],"additionalProperties":false}"#;
+
+fn unexpected_policy(_: &Candidate<'_>) -> Option<u64> {
+    panic!("invalid input reached authorization")
+}
+
+fn unexpected_handler(_: &Context, _: &Record) -> Result<Record, ()> {
+    panic!("unauthorized handler entry")
+}
+
+fn allow(call: &Candidate<'_>) -> Option<u64> {
+    if call.context.attempt == 9 { None } else { Some(25) }
+}
+
+fn echo(_: &Context, input: &Record) -> Result<Record, ()> {
+    let mut out = Vec::new();
+    for (name, value) in input {
+        match value {
+            Scalar::Integer(n) => out.push((name.clone(), Scalar::Integer(*n))),
+            Scalar::Boolean(b) => out.push((name.clone(), Scalar::Boolean(*b))),
+            _ => return Err(()),
+        }
+    }
+    Ok(out)
+}
+
+fn alternate() -> Tool<'static> {
+    Tool { key: 8, name: "order.quantity", policy: "orders.update",
+           input: QUANTITY, output: QUANTITY, handler: echo }
+}
+
+fn registration() {
+    assert!(matches!(catalog::freeze(0, vec![lookup()], policy), Err(Error::InvalidCatalog)));
+    assert!(matches!(catalog::freeze(1, vec![], policy), Err(Error::InvalidCatalog)));
+    let mut other = alternate();
+    other.name = "stock.lookup";
+    assert!(matches!(catalog::freeze(1, vec![lookup(), other], policy), Err(Error::Duplicate(8))));
+    let mut other = alternate();
+    other.key = 7;
+    assert!(matches!(catalog::freeze(1, vec![other, lookup()], policy), Err(Error::Duplicate(7))));
+    for name in ["", "space name", "a/b", "🐈"] {
+        let mut tool = lookup();
+        tool.name = name;
+        assert!(matches!(catalog::freeze(1, vec![tool], policy), Err(Error::InvalidTool(7))));
+    }
+    let mut tool = lookup();
+    tool.policy = "";
+    assert!(matches!(catalog::freeze(1, vec![tool], policy), Err(Error::InvalidTool(7))));
+    let mut too_many = Vec::new();
+    for _ in 0..65 { too_many.push(lookup()); }
+    assert!(matches!(catalog::freeze(1, too_many, policy), Err(Error::InvalidCatalog)));
+
+    for bad in [
+        r#"{"type":"object","additionalProperties":false,"custom":[]}"#,
+        r#"{"type":"object","additionalProperties":false,"properties":{"a":{"type":"string","pattern":"(?=.)"}}}"#,
+        r##"{"type":"object","additionalProperties":false,"properties":{"x":{"$ref":"https://remote.invalid/X"}}}"##,
+        r#"{"type":"object","additionalProperties":false,"$schema":"legacy"}"#,
+        r#"{"type":"object","additionalItems":true}"#,
+        r#"{"type":"object","additionalProperties":false,"properties":{"a":{"type":"typo"}}}"#,
+    ] {
+        let mut tool = alternate();
+        tool.input = bad;
+        assert!(matches!(catalog::freeze(1, vec![lookup(), tool], policy),
+            Err(Error::InputSchema(8, SchemaError::Unsupported(_)))));
+    }
+    for bad in [
+        "true",
+        r#"{"type":"object","type":"object"}"#,
+        r#"{"type":"object","additionalProperties":false,"required":["no","no"]}"#,
+        r#"{"type":"object","additionalProperties":false,"properties":{"a":{"type":"string","minLength":-1}}}"#,
+        r#"{"type":"object","additionalProperties":false,"properties":{"a":{"type":"integer","minimum":"6"}}}"#,
+        r#"{"type":"object","additionalProperties":false,"properties":{"a":{"type":"integer","multipleOf":0}}}"#,
+    ] {
+        let mut tool = lookup();
+        tool.output = bad;
+        assert!(matches!(catalog::freeze(1, vec![tool], policy), Err(Error::OutputSchema(7, SchemaError::Invalid(_)))));
+    }
+}
+
+fn arguments() {
+    let guarded = catalog::freeze(1, vec![lookup(), alternate()], unexpected_policy).unwrap();
+    assert_eq!(guarded.names(), vec!["order.quantity", "stock.lookup"]);
+    assert_eq!(guarded.schemas("STOCK.lookup"), None);
+    assert!(matches!(guarded.prepare("missing", GOOD, host(1), 10), Err(Error::Unavailable)));
+    for raw in ["{}", "null", "{", r#"{"sku":null}"#, r#"{"sku":1}"#, r#"{"sku":""}"#,
+                r#"{"sku":"A17","extra":true}"#, r#"{"sku":"A17","\u0073ku":"A17"}"#] {
+        assert!(matches!(guarded.prepare("stock.lookup", raw, host(1), 10), Err(Error::InvalidInput(_))));
+    }
+    for raw in [r#"{"qty":6}"#, r#"{"qty":-3}"#, r#"{"qty":"5"}"#, r#"{"qty":1.5}"#,
+                r#"{"qty":true}"#, r#"{"qty":9223372036854775808}"#, r#"{"qty":1,"urgent":0}"#] {
+        assert!(matches!(guarded.prepare("order.quantity", raw, host(1), 10), Err(Error::InvalidInput(_))));
+    }
+    let tools = catalog::freeze(2, vec![alternate(), lookup()], allow).unwrap();
+    assert_eq!(tools.names(), guarded.names());
+    let order = tools.prepare("order.quantity", r#"{"qty":-2,"urgent":true}"#, host(1), 10).unwrap();
+    assert_eq!(order.invoke(11).unwrap(), vec![("qty".to_string(), Scalar::Integer(-2)),
+                                               ("urgent".to_string(), Scalar::Boolean(true))]);
+    assert!(tools.prepare("order.quantity", r#"{"qty":5}"#, host(2), 10).unwrap().invoke(11).is_ok());
+    for size in [1, 32, 33] {
+        let body = format!("{{\"sku\":\"{}\"}}", "🦉".repeat(size));
+        assert_eq!(tools.prepare("stock.lookup", &body, host(3), 10).is_ok(), size <= 32);
+    }
+    let mut empty = alternate();
+    empty.input = EMPTY;
+    empty.output = EMPTY;
+    let noop = catalog::freeze(3, vec![empty], allow).unwrap();
+    assert!(noop.prepare_decoded("order.quantity", None, host(1), 10).unwrap().invoke(11).unwrap().is_empty());
+}
+
+fn field_limits() {
+    let mut fields = String::new();
+    for index in 0..65 {
+        if index != 0 { fields.push(','); }
+        fields.push_str(&format!(r#""f{}":{{"type":"integer"}}"#, index));
+        if index < 63 { continue; }
+        let source = format!(r#"{{"type":"object","properties":{{{}}},"additionalProperties":false,"required":["f63"]}}"#, fields);
+        let tool = Tool { key: 1, name: "wide", policy: "test", input: &source, output: &source, handler: echo };
+        let result = catalog::freeze(1, vec![tool], allow);
+        if index == 63 {
+            let tools = result.unwrap();
+            assert!(matches!(tools.prepare("wide", "{}", host(1), 1), Err(Error::InvalidInput("missing"))));
+            let last = tools.prepare("wide", r#"{"f63":9223372036854775807}"#, host(1), 1).unwrap();
+            assert!(last.invoke(2).is_ok());
+        } else {
+            assert!(matches!(result, Err(Error::InputSchema(1, SchemaError::Limit))));
+        }
+    }
+}
+
+fn authorization() {
+    let catalog = snapshot();
+    // Existing permit retains the old entry even if a new snapshot replaces the handler.
+    let pending = catalog.prepare("stock.lookup", GOOD, host(1), 10).unwrap();
+    let mut changed = lookup();
+    changed.handler = unexpected_handler;
+    let replacement = catalog::freeze(2, vec![changed], policy).unwrap();
+    assert!(matches!(replacement.prepare("stock.lookup", GOOD, host(2), 10), Err(Error::Unavailable)));
+    assert!(pending.invoke(11).is_ok());
+    for i in 0..4 {
+        let mut tool = lookup();
+        tool.handler = unexpected_handler;
+        if i == 0 { tool.policy = "inventory.write"; }
+        if i == 1 { tool.key = 8; }
+        let tools = catalog::freeze(1, vec![tool], policy).unwrap();
+        let mut identity = host(1);
+        if i == 2 { identity.subject = 43; }
+        if i == 3 { identity.tenant = 6; }
+        assert!(matches!(tools.prepare("stock.lookup", GOOD, identity, 10), Err(Error::Unavailable)));
+    }
+    let mut tool = lookup();
+    tool.handler = unexpected_handler;
+    let tools = catalog::freeze(1, vec![tool], allow).unwrap();
+    assert!(matches!(tools.prepare("stock.lookup", GOOD, host(9), 10), Err(Error::Unavailable)));
+    assert!(matches!(tools.prepare("stock.lookup", GOOD, host(0), 10), Err(Error::Stale)));
+    assert!(matches!(tools.prepare("stock.lookup", GOOD, host(2), 25), Err(Error::Stale)));
+    for now in [9, 25, 30] {
+        assert_eq!(tools.prepare("stock.lookup", GOOD, host(1), 10).unwrap().invoke(now), Err(Error::Stale));
+    }
+    let mut early = host(3);
+    early.deadline = 11;
+    assert_eq!(tools.prepare("stock.lookup", GOOD, early, 10).unwrap().invoke(11), Err(Error::Stale));
+}
+
+fn invalid_output(ctx: &Context, _: &Record) -> Result<Record, ()> {
+    match ctx.attempt {
+        1 => Ok(vec![("units".to_string(), Scalar::Integer(-1))]),
+        2 => Ok(vec![("units".to_string(), Scalar::Boolean(true))]),
+        3 => Ok(vec![]),
+        4 => Ok(vec![("secret".to_string(), Scalar::Text("private".to_string()))]),
+        _ => Err(()),
+    }
+}
+
+fn nested(_: &Context, input: &Record) -> Result<Record, ()> {
+    let fields = vec![("lines".to_string(),Scalar::Array(vec![
+        Scalar::Object(vec![("cost".to_string(),Scalar::Number("1.25".to_string()))]),
+        Scalar::Null,
+    ]))];
+    assert_eq!(input,&fields);
+    Ok(fields)
+}
+
+fn nested_contract() {
+    let schema = r##"{"type":"object","$defs":{"price":{"type":"number","multipleOf":0.05}},
+        "allOf":[{"properties":{"lines":{"type":"array","prefixItems":[{"type":"object",
+        "properties":{"cost":{"$ref":"#/$defs/price"}},"required":["cost"]}],"items":{"type":"null"}}}}],
+        "required":["lines"],"unevaluatedProperties":false}"##;
+    let tool = Tool { key: 1, name: "order", policy: "read", input: schema, output: schema, handler: nested };
+    let tools = catalog::freeze(1,vec![tool],allow).unwrap();
+    let data = r#"{"lines":[{"cost":1.25},null]}"#;
+    let output = tools.prepare("order",data,host(1),10).unwrap().invoke(11).unwrap();
+    assert_eq!(crate::replies::encode_record(&output),data);
+    assert!(matches!(tools.prepare("order",&data.replace("1.25","1.24"),host(1),10),Err(Error::InvalidInput(_))));
+}
+
+pub(super) fn check() {
+    nested_contract();
+    registration();
+    arguments();
+    field_limits();
+    authorization();
+    let mut tool = lookup();
+    tool.handler = invalid_output;
+    let tools = catalog::freeze(1, vec![tool], policy).unwrap();
+    for attempt in 1..=4 {
+        let permit = tools.prepare("stock.lookup", GOOD, host(attempt), 10).unwrap();
+        assert!(matches!(permit.invoke(11), Err(Error::InvalidOutput(_))));
+    }
+    let permit = tools.prepare("stock.lookup", GOOD, host(5), 10).unwrap();
+    assert_eq!(permit.invoke(11), Err(Error::Handler));
+}

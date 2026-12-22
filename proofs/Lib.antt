@@ -1,0 +1,18 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from Rattle.core.specs.Lemmas.Text.Characters use has_its_characters
+from Rattle.prism_mcp_rattle.crate.needs use stock-scalar_count-returns-goal
+from std.Path use ◌∙◌
+from Rattle.core.specs.Lemmas.Traits.Hash use same_text
+from Rattle.prism_mcp_rattle.crate.needs use stock-same_sku-returns-goal
+from std.Path use sym
+
+pub stock-scalar_count-returns {𝓁} : stock-scalar_count-returns-goal {𝓁}
+stock-scalar_count-returns known =
+    let decoded = has_its_characters known.args.text.now known.chars.ensures.is_utf8 in
+    known.count.ensures.value _ decoded.0 (known.chars.ensures.same ∙ decoded.1)
+
+pub stock-same_sku-returns {𝓁} : stock-same_sku-returns-goal {𝓁}
+stock-same_sku-returns known accepted =
+    same_text known.args.a.now known.args.b.now (sym known.eq.ensures.value ∙ accepted)

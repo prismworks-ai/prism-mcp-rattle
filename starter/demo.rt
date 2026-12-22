@@ -1,0 +1,131 @@
+//! A local-only host and client. The synthetic grant is an exact match.
+#![dialect(Rust)]
+
+use crate::catalog::{self, Candidate, Context, Record, Scalar, Tool};
+use crate::client::{Client, Error, Reply};
+use crate::definitions::examples;
+use crate::server::{Server, Driver, View};
+use crate::testing::{self, Expect};
+use crate::{schema, json, stdio};
+
+pub(super) struct Example {
+    pub(super) tool: Tool<'static>,
+    pub(super) allowed: &'static str,
+    pub(super) args: &'static str,
+    pub(super) denied: &'static str,
+    pub(super) units: i64,
+    pub(super) output: &'static str,
+}
+
+// This closed predicate has no callbacks, clock reads, I/O or permit creation.
+fn allows(example: &Example, tenant: u64, subject: u64, input: &Record) -> bool {
+    if tenant != 5 || subject != 42 { return false; }
+    let [(field, Scalar::Text(sku))] = input.as_slice() else { return false; };
+    field == "sku" && sku == example.allowed
+}
+
+fn local_demo_policy(call: &Candidate<'_>) -> Option<u64> {
+    let ex = examples().into_iter().find(|e| e.tool.key == call.key)?;
+    if call.epoch == 1 && call.name == ex.tool.name && call.policy == ex.tool.policy
+        && allows(&ex, call.context.tenant, call.context.subject, call.input) {
+        Some(call.context.deadline)
+    } else { None }
+}
+
+fn visible(context: &Context, _: &str) -> Option<View> {
+    if context.tenant != 5 || context.subject != 42 { return None; }
+    Some(View { description: "Synthetic stock count.", correction: "Check sku against the listed input schema." })
+}
+
+// Dry-run input is a transport envelope with an opaque argument string.
+// Only the two synthetic principals are selectable. Never echo user values.
+fn explain(frame: &str) -> Result<(), ()> {
+    let request = json::decode(frame).map_err(|_| ())?;
+    let name = request.text("tool").ok_or(())?;
+    let raw = request.text("raw").ok_or(())?;
+    let subject = match request.text("identity") {
+        Some("demo") => 42,
+        Some("untrusted") => 99,
+        _ => return Err(()),
+    };
+    let Some(ex) = examples().into_iter().find(|e| e.tool.name == name) else {
+        println!("lookup /name unknown-tool");
+        return Ok(());
+    };
+    let plan = schema::compile(ex.tool.input).map_err(|_| ())?;
+    let Ok(value) = json::decode(raw) else {
+        println!("input /arguments invalid-json");
+        return Ok(());
+    };
+    match plan.decode(Some(&value)) {
+        Err(rule) => {
+            let path = match rule {
+                "type" | "length" | "missing" => "/arguments/sku",
+                _ => "/arguments",
+            };
+            match rule {
+                "type" => println!("input {} type (expected string)", path),
+                "length" => println!("input {} length (outside declared range)", path),
+                "missing" => println!("input {} missing (required string)", path),
+                _ => println!("input {} {}", path, rule),
+            }
+        }
+        Ok(input) => {
+            if allows(&ex, 5, subject, &input) { println!("policy /arguments/sku would-allow"); }
+            else { println!("policy /arguments/sku denied"); }
+        }
+    }
+    Ok(())
+}
+
+fn memory(driver: &mut Driver<'_>) {
+    for ex in examples() {
+        let name = ex.tool.name;
+        testing::call(driver, name, ex.args, Expect::Output(ex.output));
+        testing::call(driver, name, r#"{"sku":17}"#, Expect::ToolError);
+        testing::call(driver, name, ex.denied, Expect::Protocol(-32602));
+        println!("{} success, invalid input and denial passed", name);
+    }
+    driver.shutdown();
+}
+
+fn reply(client: &mut Client, id: u64) -> Result<Reply, Error> {
+    let event = client.next_event().unwrap().unwrap();
+    assert_eq!(event.id, id);
+    event.result
+}
+
+fn client_demo() {
+    let mut client = Client::stdio().unwrap();
+    let id = client.discover(5000).unwrap();
+    assert!(matches!(reply(&mut client, id), Ok(Reply::Discovered)));
+    let id = client.list(5000).unwrap();
+    let Reply::Tools(tools) = reply(&mut client, id).unwrap() else { panic!("expected list"); };
+    assert_eq!(tools.len(), examples().len());
+    for ex in examples() {
+        let tool = tools.iter().find(|t| t.name() == ex.tool.name).unwrap();
+        let id = client.call_json(tool, ex.args, 5000, false).unwrap();
+        let Reply::Output(record) = reply(&mut client, id).unwrap() else { panic!("expected output"); };
+        assert_eq!(record, vec![("units".to_string(), Scalar::Integer(ex.units))]);
+        assert!(matches!(client.call_json(tool, r#"{"sku":17}"#, 5000, false), Err(Error::Input(_))));
+        let id = client.call_json(tool, ex.denied, 5000, false).unwrap();
+        assert!(matches!(reply(&mut client, id), Err(Error::Protocol(-32602))));
+    }
+    assert!(client.close().is_empty());
+}
+
+pub(super) fn run() -> Result<(), ()> {
+    let mode = std::env::args().nth(1).ok_or(())?;
+    if mode == "--explain" { return stdio::read_lines(|line| explain(&line)); }
+    if mode == "--client" { client_demo(); return Ok(()); }
+    let tools = examples().into_iter().map(|ex| ex.tool).collect();
+    let catalog = catalog::freeze(1, tools, local_demo_policy).unwrap();
+    let config = Server { name: "stock-starter", version: "0.1.0", tenant: 5, subject: 42,
+        timeout_ms: 30000, visible };
+    let mut driver = Driver::new(&catalog, config)?;
+    match mode.as_str() {
+        "--stdio" => driver.serve_stdio(),
+        "--test" => { memory(&mut driver); Ok(()) }
+        _ => Err(()),
+    }
+}

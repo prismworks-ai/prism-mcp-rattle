@@ -1,0 +1,424 @@
+//! Compile only schema-valued locations. Link references after indexing every resource.
+#![dialect(Rust)]
+
+use crate::catalog::SchemaError;
+use crate::catalog::SchemaError::{Invalid, Limit, Unsupported};
+use crate::decimal::Decimal;
+use crate::json::Value;
+use crate::pattern::Pattern;
+use crate::schema_uri as uri;
+use std::collections::BTreeSet;
+
+pub(super) enum Rule {
+    Reject,
+    Type(Vec<String>),
+    Choices(BTreeSet<String>),
+    Number(String, Decimal),
+    Count(String, usize),
+    Required(Option<String>, Vec<String>),
+    Pattern(Pattern),
+    Unique,
+    Branches(String, Vec<usize>),
+    Not(usize),
+    Dependency(String, usize),
+    Reference(usize, Option<String>),
+}
+
+pub(super) struct Node {
+    pub(super) resource: usize,
+    pub(super) rules: Vec<Rule>,
+    pub(super) condition: Option<usize>,
+    pub(super) yes: Option<usize>,
+    pub(super) no: Option<usize>,
+    pub(super) properties: Vec<(String, usize)>,
+    pub(super) patterns: Vec<(Pattern, usize)>,
+    pub(super) names: Option<usize>,
+    pub(super) additional: Option<usize>,
+    pub(super) prefix: Vec<usize>,
+    pub(super) items: Option<usize>,
+    pub(super) contains: Option<usize>,
+    pub(super) min: usize,
+    pub(super) max: usize,
+    pub(super) more_items: Option<usize>,
+    pub(super) more_keys: Option<usize>,
+}
+
+impl Node {
+    fn new(resource: usize) -> Self {
+        Self {
+            resource,
+            rules: Vec::new(),
+            condition: None,
+            yes: None,
+            no: None,
+            properties: Vec::new(),
+            patterns: Vec::new(),
+            names: None,
+            additional: None,
+            prefix: Vec::new(),
+            items: None,
+            contains: None,
+            min: 1,
+            max: usize::MAX,
+            more_items: None,
+            more_keys: None,
+        }
+    }
+}
+
+pub(super) struct Program {
+    pub(super) nodes: Vec<Node>,
+    pub(super) dynamic: Vec<(usize, String, usize)>,
+}
+
+// JSON equality ignores object member order, numeric spelling and negative zero.
+pub(super) fn key(v: &Value<'_>, budget: &mut usize) -> Result<String, &'static str> {
+    let result = match v {
+        Value::Number(raw) => Decimal::parse(raw).ok_or("limit")?.key(),
+        Value::Object(entries) => {
+            let mut fields = Vec::new();
+            for (name, item) in entries {
+                fields.push(format!("{}:{}", Value::Text(name.clone()).encode(), key(item, budget)?));
+            }
+            fields.sort();
+            format!("{{{}}}", fields.join(","))
+        }
+        Value::Array(values) => {
+            let mut items = Vec::new();
+            for item in values {
+                items.push(key(item, budget)?);
+            }
+            format!("[{}]", items.join(","))
+        }
+        _ => v.encode(),
+    };
+    *budget = budget.checked_sub(result.len()).ok_or("limit")?;
+    Ok(result)
+}
+
+fn string<'a>(value: &'a Value<'_>) -> Result<&'a str, SchemaError> {
+    let Value::Text(s) = value else {
+        return Err(Invalid("string"));
+    };
+    Ok(s)
+}
+
+fn strings(value: &Value<'_>) -> Result<Vec<String>, SchemaError> {
+    let Value::Array(items) = value else {
+        return Err(Invalid("array"));
+    };
+    let mut list = Vec::new();
+    for item in items {
+        let name = string(item)?.to_string();
+        if list.contains(&name) {
+            return Err(Invalid("duplicate"));
+        }
+        list.push(name);
+    }
+    Ok(list)
+}
+
+fn number(value: &Value<'_>) -> Result<Decimal, SchemaError> {
+    let Value::Number(n) = value else {
+        return Err(Invalid("number"));
+    };
+    Decimal::parse(n).ok_or(Limit)
+}
+
+struct Index {
+    program: Program,
+    paths: Vec<String>,
+    roots: Vec<(String, usize)>,
+    anchors: Vec<(usize, String, usize, bool)>,
+    pending: Vec<(usize, String, String, bool)>,
+}
+
+impl Index {
+    fn register(&mut self, uri: String, index: usize) -> Result<(), SchemaError> {
+        if self.roots.iter().any(|(s, i)| *s == uri && *i != index) {
+            return Err(Invalid("duplicate $id"));
+        }
+        self.roots.push((uri, index));
+        Ok(())
+    }
+
+    fn add(
+        &mut self,
+        value: &Value<'_>,
+        path: String,
+        parent: &str,
+        scope: usize,
+        root: bool,
+    ) -> Result<usize, SchemaError> {
+        let index = self.paths.len();
+        if index >= 1024 || path.len() > 4096 {
+            return Err(Limit);
+        }
+        self.paths.push(path.clone());
+        let mut base = parent.to_string();
+        let mut resource = scope;
+        if root {
+            self.register(base.clone(), index)?;
+            resource = index;
+        }
+        if let Some(id) = value.get("$id") {
+            let s = string(id)?;
+            base = uri::resolve(parent, s.strip_suffix('#').unwrap_or(s))?;
+            resource = index;
+            self.register(base.clone(), index)?;
+        }
+        self.program.nodes.push(Node::new(resource));
+        let mut node = Node::new(resource);
+        match value {
+            Value::Bool(false) => node.rules.push(Rule::Reject),
+            Value::Bool(true) => {}
+            Value::Object(entries) => {
+                for (keyword, v) in entries {
+                    let k = keyword.as_str();
+                    let location = format!("{}/{}", path, keyword);
+                    match k {
+                        "$id" => {}
+                        "$schema" => {
+                            if resource != index
+                                || string(v)? != "https://json-schema.org/draft/2020-12/schema"
+                            {
+                                return Err(Unsupported("$schema".to_string()));
+                            }
+                        }
+                        "$anchor" | "$dynamicAnchor" => {
+                            let name = string(v)?;
+                            if !uri::anchor(name)
+                                || self.anchors.iter().any(|(r, n, _, _)| *r == resource && n == name)
+                            {
+                                return Err(Invalid("anchor"));
+                            }
+                            let dynamic = k == "$dynamicAnchor";
+                            self.anchors.push((resource, name.to_string(), index, dynamic));
+                            if dynamic {
+                                self.program.dynamic.push((resource, name.to_string(), index));
+                            }
+                        }
+                        "$ref" | "$dynamicRef" => {
+                            let s = string(v)?;
+                            let (id, fragment) = s.split_once('#').unwrap_or((s, ""));
+                            self.pending.push((
+                                index,
+                                uri::resolve(&base, id)?,
+                                uri::fragment(fragment)?,
+                                k == "$dynamicRef",
+                            ));
+                        }
+                        "$comment" | "description" | "title" | "format" | "contentEncoding"
+                        | "contentMediaType" => {
+                            string(v)?;
+                        }
+                        "default" => {}
+                        "examples" => {
+                            if !matches!(v, Value::Array(_)) {
+                                return Err(Invalid("examples"));
+                            }
+                        }
+                        "deprecated" | "readOnly" | "writeOnly" | "uniqueItems" => {
+                            let Value::Bool(flag) = v else {
+                                return Err(Invalid("boolean"));
+                            };
+                            if k == "uniqueItems" && *flag {
+                                node.rules.push(Rule::Unique);
+                            }
+                        }
+                        "type" => {
+                            let names = match v {
+                                Value::Text(s) => vec![s.clone()],
+                                _ => strings(v)?,
+                            };
+                            if names.is_empty() {
+                                return Err(Invalid("type"));
+                            }
+                            for t in &names {
+                                if !matches!(
+                                    t.as_str(),
+                                    "object" | "array" | "null" | "boolean" | "string" | "number" | "integer"
+                                ) {
+                                    return Err(Unsupported(t.clone()));
+                                }
+                            }
+                            node.rules.push(Rule::Type(names));
+                        }
+                        "enum" | "const" => {
+                            let mut choices = BTreeSet::new();
+                            let mut budget = 2000000;
+                            if k == "enum" {
+                                let Value::Array(items) = v else {
+                                    return Err(Invalid("enum"));
+                                };
+                                for item in items {
+                                    choices.insert(key(item, &mut budget).map_err(|_| Limit)?);
+                                }
+                            } else {
+                                choices.insert(key(v, &mut budget).map_err(|_| Limit)?);
+                            }
+                            node.rules.push(Rule::Choices(choices));
+                        }
+                        "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" | "multipleOf" => {
+                            let bound = number(v)?;
+                            if k == "multipleOf" && !bound.positive() {
+                                return Err(Invalid("multipleOf"));
+                            }
+                            node.rules.push(Rule::Number(keyword.clone(), bound));
+                        }
+                        "minLength" | "maxLength" | "minItems" | "maxItems" | "minProperties"
+                        | "maxProperties" | "minContains" | "maxContains" => {
+                            let count = number(v)?.count().ok_or(Invalid("count"))?;
+                            match k {
+                                "minContains" => node.min = count,
+                                "maxContains" => node.max = count,
+                                _ => node.rules.push(Rule::Count(keyword.clone(), count)),
+                            }
+                        }
+                        "pattern" => node.rules.push(Rule::Pattern(Pattern::compile(string(v)?)?)),
+                        "required" => node.rules.push(Rule::Required(None, strings(v)?)),
+                        "dependentRequired" => {
+                            let Value::Object(map) = v else {
+                                return Err(Invalid("dependentRequired"));
+                            };
+                            for (name, list) in map {
+                                node.rules.push(Rule::Required(Some(name.clone()), strings(list)?));
+                            }
+                        }
+                        "properties" | "patternProperties" | "dependentSchemas" | "$defs" => {
+                            let Value::Object(map) = v else {
+                                return Err(Invalid("schema map"));
+                            };
+                            if k == "properties" && map.len() > 64 {
+                                return Err(Limit);
+                            }
+                            for (name, item) in map {
+                                if k == "properties" && name.len() > 128 {
+                                    return Err(Limit);
+                                }
+                                let child = self.add(
+                                    item,
+                                    format!("{}/{}", location, uri::token(name)),
+                                    &base,
+                                    resource,
+                                    false,
+                                )?;
+                                match k {
+                                    "properties" => node.properties.push((name.clone(), child)),
+                                    "patternProperties" => {
+                                        node.patterns.push((Pattern::compile(name)?, child))
+                                    }
+                                    "dependentSchemas" => {
+                                        node.rules.push(Rule::Dependency(name.clone(), child))
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        "prefixItems" | "allOf" | "anyOf" | "oneOf" => {
+                            let Value::Array(items) = v else {
+                                return Err(Invalid("subschemas"));
+                            };
+                            if items.is_empty() {
+                                return Err(Invalid("empty subschemas"));
+                            }
+                            let mut children = Vec::new();
+                            for (i, item) in items.iter().enumerate() {
+                                children.push(self.add(
+                                    item,
+                                    format!("{}/{}", location, i),
+                                    &base,
+                                    resource,
+                                    false,
+                                )?);
+                            }
+                            if k == "prefixItems" {
+                                node.prefix = children;
+                            } else {
+                                node.rules.push(Rule::Branches(keyword.clone(), children));
+                            }
+                        }
+                        "items"
+                        | "contains"
+                        | "unevaluatedItems"
+                        | "unevaluatedProperties"
+                        | "propertyNames"
+                        | "if"
+                        | "then"
+                        | "else"
+                        | "additionalProperties"
+                        | "not"
+                        | "contentSchema" => {
+                            let child = self.add(v, location, &base, resource, false)?;
+                            match k {
+                                "items" => node.items = Some(child),
+                                "contains" => node.contains = Some(child),
+                                "unevaluatedItems" => node.more_items = Some(child),
+                                "unevaluatedProperties" => node.more_keys = Some(child),
+                                "propertyNames" => node.names = Some(child),
+                                "additionalProperties" => node.additional = Some(child),
+                                "if" => node.condition = Some(child),
+                                "then" => node.yes = Some(child),
+                                "else" => node.no = Some(child),
+                                "not" => node.rules.push(Rule::Not(child)),
+                                _ => {}
+                            }
+                        }
+                        _ => return Err(Unsupported(keyword.clone())),
+                    }
+                }
+            }
+            _ => return Err(Invalid("schema")),
+        }
+        self.program.nodes[index] = node;
+        Ok(index)
+    }
+
+    fn link(mut self) -> Result<Program, SchemaError> {
+        for (index, id, fragment, dynamic) in self.pending {
+            let Some((_, root)) = self.roots.iter().find(|(s, _)| *s == id) else {
+                return Err(Unsupported("unresolved resource".to_string()));
+            };
+            let mut name = None;
+            let target = if fragment.is_empty() {
+                *root
+            } else if fragment.starts_with('/') {
+                let path = format!("{}{}", self.paths[*root], fragment);
+                self.paths.iter().position(|s| *s == path).ok_or(Invalid("pointer"))?
+            } else {
+                let Some((_, _, node, flag)) =
+                    self.anchors.iter().find(|(r, s, _, _)| r == root && *s == fragment)
+                else {
+                    return Err(Invalid("anchor"));
+                };
+                if dynamic && *flag {
+                    name = Some(fragment);
+                }
+                *node
+            };
+            self.program.nodes[index].rules.push(Rule::Reference(target, name));
+        }
+        Ok(self.program)
+    }
+}
+
+pub(super) fn build(schema: &Value<'_>, resources: &Value<'_>) -> Result<Program, SchemaError> {
+    let Value::Object(map) = resources else {
+        return Err(Invalid("resources"));
+    };
+    let mut index = Index {
+        program: Program { nodes: Vec::new(), dynamic: Vec::new() },
+        paths: Vec::new(),
+        roots: Vec::new(),
+        anchors: Vec::new(),
+        pending: Vec::new(),
+    };
+    index.add(schema, "0".to_string(), "", 0, true)?;
+    for (i, (name, value)) in map.iter().enumerate() {
+        if !uri::absolute(name) {
+            return Err(Invalid("resource URI"));
+        }
+        index.add(value, (i + 1).to_string(), &uri::resolve("", name)?, 0, true)?;
+    }
+    index.link()
+}

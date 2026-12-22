@@ -1,0 +1,102 @@
+//! Internal stdio boundary for the demo. Executable tests only, no framing theorem.
+#![dialect(Rust)]
+
+use crate::MAX_MESSAGE_BYTES as MAX_BYTES;
+
+#[derive(Debug, PartialEq)]
+pub(super) enum FrameError {
+    TooLong,
+    InvalidUtf8,
+    Empty,
+    EmbeddedCr,
+    Truncated,
+    Closed,
+}
+
+// Read one byte at a time from a bounded I/O chunk. Emit one line or fail
+// terminally. Never reinterpret the tail of a damaged line as another call.
+pub(super) struct Lines {
+    bytes: Vec<u8>,
+    pending_cr: bool,
+    closed: bool,
+}
+
+impl Lines {
+    pub(super) fn new() -> Self {
+        Self { bytes: Vec::new(), pending_cr: false, closed: false }
+    }
+
+    pub(super) fn push(&mut self, byte: u8) -> Result<Option<String>, FrameError> {
+        if self.closed { return Err(FrameError::Closed); }
+        // Fail closed on every error path, including UTF-8 conversion.
+        self.closed = true;
+        let line = if byte == b'\n' {
+            if self.bytes.is_empty() { return Err(FrameError::Empty); }
+            self.pending_cr = false;
+            let bytes = std::mem::take(&mut self.bytes);
+            Some(String::from_utf8(bytes).map_err(|_| FrameError::InvalidUtf8)?)
+        } else if self.pending_cr {
+            return Err(FrameError::EmbeddedCr);
+        } else {
+            if byte == b'\r' {
+                self.pending_cr = true;
+            } else {
+                if self.bytes.len() >= MAX_BYTES { return Err(FrameError::TooLong); }
+                self.bytes.push(byte);
+            }
+            None
+        };
+        self.closed = false;
+        Ok(line)
+    }
+
+    pub(super) fn finish(&mut self) -> Result<(), FrameError> {
+        if self.closed { return Err(FrameError::Closed); }
+        self.closed = true;
+        if !self.bytes.is_empty() || self.pending_cr { return Err(FrameError::Truncated); }
+        Ok(())
+    }
+}
+
+pub(super) fn check_framing() {
+    use FrameError::*;
+    let input = "\"猫\"\r\n{}\n".as_bytes();
+    for split in 0..=input.len() {
+        let mut reader = Lines::new();
+        let mut output = Vec::new();
+        for chunk in [&input[..split], &input[split..]] {
+            for byte in chunk {
+                if let Some(line) = reader.push(*byte).unwrap() { output.push(line); }
+            }
+        }
+        assert_eq!(output, ["\"猫\"", "{}"]);
+        assert_eq!(reader.finish(), Ok(()));
+        assert_eq!(reader.push(b'{'), Err(Closed));
+    }
+
+    for (data, expected) in [(b"\n".as_slice(), Empty), (b"\r\n", Empty),
+                             (b"\xff\n", InvalidUtf8), (b"{\r}", EmbeddedCr)] {
+        let mut reader = Lines::new();
+        for byte in &data[..data.len() - 1] { assert_eq!(reader.push(*byte), Ok(None)); }
+        assert_eq!(reader.push(data[data.len() - 1]), Err(expected));
+        assert_eq!(reader.push(b'\n'), Err(Closed));
+    }
+    for byte in [b'{', b'\r'] {
+        let mut reader = Lines::new();
+        assert_eq!(reader.push(byte), Ok(None));
+        assert_eq!(reader.finish(), Err(Truncated));
+    }
+    for end in [b'\r', b'\n', b'x'] {
+        let mut reader = Lines::new();
+        for _ in 0..MAX_BYTES { assert_eq!(reader.push(b'x'), Ok(None)); }
+        if end == b'x' {
+            assert_eq!(reader.push(end), Err(TooLong));
+            assert_eq!(reader.push(b'\n'), Err(Closed));
+        } else {
+            if end == b'\r' { assert_eq!(reader.push(end), Ok(None)); }
+            let line = reader.push(b'\n').unwrap().unwrap();
+            assert_eq!(line.len(), MAX_BYTES);
+            assert_eq!(reader.finish(), Ok(()));
+        }
+    }
+}

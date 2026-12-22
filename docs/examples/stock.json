@@ -1,0 +1,299 @@
+[
+  {
+    "label": "discover",
+    "policy": "allow",
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "server/discover",
+      "params": {
+        "_meta": {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {},
+          "io.modelcontextprotocol/clientInfo": {
+            "name": "example-client",
+            "version": "0.1.0"
+          }
+        }
+      }
+    },
+    "expected": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "result": {
+        "resultType": "complete",
+        "_meta": {
+          "io.modelcontextprotocol/serverInfo": {
+            "name": "stock-demo",
+            "version": "0.1.0"
+          }
+        },
+        "supportedVersions": [
+          "2026-07-28"
+        ],
+        "capabilities": {
+          "tools": {}
+        },
+        "ttlMs": 0,
+        "cacheScope": "private"
+      }
+    },
+    "handlerEntries": 0
+  },
+  {
+    "label": "list",
+    "policy": "allow",
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 2,
+      "method": "tools/list",
+      "params": {
+        "_meta": {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {},
+          "io.modelcontextprotocol/clientInfo": {
+            "name": "example-client",
+            "version": "0.1.0"
+          }
+        }
+      }
+    },
+    "expected": {
+      "jsonrpc": "2.0",
+      "id": 2,
+      "result": {
+        "resultType": "complete",
+        "_meta": {
+          "io.modelcontextprotocol/serverInfo": {
+            "name": "stock-demo",
+            "version": "0.1.0"
+          }
+        },
+        "tools": [
+          {
+            "name": "stock.lookup",
+            "description": "Look up available units for a stock keeping unit.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "sku": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 32
+                }
+              },
+              "required": [
+                "sku"
+              ],
+              "additionalProperties": false
+            },
+            "outputSchema": {
+              "type": "object",
+              "properties": {
+                "units": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "units"
+              ],
+              "additionalProperties": false
+            }
+          }
+        ],
+        "ttlMs": 0,
+        "cacheScope": "private"
+      }
+    },
+    "handlerEntries": 0
+  },
+  {
+    "label": "valid",
+    "policy": "allow",
+    "request": {
+      "jsonrpc": "2.0",
+      "id": "3",
+      "method": "tools/call",
+      "params": {
+        "_meta": {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {},
+          "io.modelcontextprotocol/clientInfo": {
+            "name": "example-client",
+            "version": "0.1.0"
+          }
+        },
+        "name": "stock.lookup",
+        "arguments": {
+          "sku": "A17"
+        }
+      }
+    },
+    "expected": {
+      "jsonrpc": "2.0",
+      "id": "3",
+      "result": {
+        "resultType": "complete",
+        "_meta": {
+          "io.modelcontextprotocol/serverInfo": {
+            "name": "stock-demo",
+            "version": "0.1.0"
+          }
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"units\":7}"
+          }
+        ],
+        "structuredContent": {
+          "units": 7
+        }
+      }
+    },
+    "handlerEntries": 1
+  },
+  {
+    "label": "invalid-argument",
+    "policy": "allow",
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 4,
+      "method": "tools/call",
+      "params": {
+        "_meta": {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {},
+          "io.modelcontextprotocol/clientInfo": {
+            "name": "example-client",
+            "version": "0.1.0"
+          }
+        },
+        "name": "stock.lookup",
+        "arguments": {
+          "sku": 17
+        }
+      }
+    },
+    "expected": {
+      "jsonrpc": "2.0",
+      "id": 4,
+      "result": {
+        "resultType": "complete",
+        "_meta": {
+          "io.modelcontextprotocol/serverInfo": {
+            "name": "stock-demo",
+            "version": "0.1.0"
+          }
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "sku must be a string of 1 to 32 characters."
+          }
+        ],
+        "isError": true
+      }
+    },
+    "handlerEntries": 0
+  },
+  {
+    "label": "unknown",
+    "policy": "allow",
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 5,
+      "method": "tools/call",
+      "params": {
+        "_meta": {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {},
+          "io.modelcontextprotocol/clientInfo": {
+            "name": "example-client",
+            "version": "0.1.0"
+          }
+        },
+        "name": "stock.missing",
+        "arguments": {
+          "sku": "A17"
+        }
+      }
+    },
+    "expected": {
+      "jsonrpc": "2.0",
+      "id": 5,
+      "error": {
+        "code": -32602,
+        "message": "Unknown tool."
+      }
+    },
+    "handlerEntries": 0
+  },
+  {
+    "label": "hidden",
+    "policy": "deny",
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 6,
+      "method": "tools/call",
+      "params": {
+        "_meta": {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {},
+          "io.modelcontextprotocol/clientInfo": {
+            "name": "example-client",
+            "version": "0.1.0"
+          }
+        },
+        "name": "stock.lookup",
+        "arguments": {
+          "sku": "A17"
+        }
+      }
+    },
+    "expected": {
+      "jsonrpc": "2.0",
+      "id": 6,
+      "error": {
+        "code": -32602,
+        "message": "Unknown tool."
+      }
+    },
+    "handlerEntries": 0
+  },
+  {
+    "label": "unsupported-version",
+    "policy": "allow",
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 7,
+      "method": "server/discover",
+      "params": {
+        "_meta": {
+          "io.modelcontextprotocol/protocolVersion": "2099-01-01",
+          "io.modelcontextprotocol/clientCapabilities": {},
+          "io.modelcontextprotocol/clientInfo": {
+            "name": "example-client",
+            "version": "0.1.0"
+          }
+        }
+      }
+    },
+    "expected": {
+      "jsonrpc": "2.0",
+      "id": 7,
+      "error": {
+        "code": -32022,
+        "message": "Unsupported protocol version.",
+        "data": {
+          "supported": [
+            "2026-07-28"
+          ],
+          "requested": "2099-01-01"
+        }
+      }
+    },
+    "handlerEntries": 0
+  }
+]

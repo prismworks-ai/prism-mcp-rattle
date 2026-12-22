@@ -1,0 +1,75 @@
+//! Optional 2026-07-28 compatibility codecs. No model, directory access or log sink.
+#![dialect(Rust)]
+
+use crate::interactions::{only, quote, Challenge, Decision};
+use crate::json::Value;
+
+pub(super) fn level(s: &str) -> Option<usize> {
+    ["debug","info","notice","warning","error","critical","alert","emergency"].iter().position(|v| *v == s)
+}
+
+pub(super) fn notice(params: &Value<'_>) -> Option<String> {
+    let threshold = params.get("_meta")?.text("io.modelcontextprotocol/logLevel")?;
+    if level(threshold)? > 1 { return None; }
+    Some(r#"{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"Tool call admitted."}}"#.to_string())
+}
+
+pub(super) fn read_log(value: &Value<'_>, threshold: &str) -> Option<String> {
+    let p = value.get("params")?;
+    if level(p.text("level")?)? < level(threshold)? || !p.optional_text("logger") { return None; }
+    p.get("data")?;
+    let data = p.encode();
+    (data.len() <= 4096).then_some(data)
+}
+
+fn bounded(s: &str) -> bool { !s.is_empty() && s.len() <= 4096 }
+
+pub(super) fn sample(text: &str, max: u32) -> Option<String> {
+    if !bounded(text) || !(1..=1024).contains(&max) { return None; }
+    Some(format!(r#"{{"method":"sampling/createMessage","params":{{"messages":[{{"role":"user","content":{{"type":"text","text":{}}}}}],"maxTokens":{}}}}}"#, quote(text), max))
+}
+
+fn text<'a>(v: &'a Value<'_>, role: &str) -> Option<&'a str> {
+    let c = v.get("content")?;
+    if v.text("role")? != role || !only(c, &["type", "text"]) || c.text("type")? != "text" { return None; }
+    c.text("text").filter(|s| bounded(s))
+}
+
+pub(super) fn parse(input: &Value<'_>) -> Option<Challenge> {
+    if !only(input, &["method", "params"]) { return None; }
+    match input.text("method")? {
+        "roots/list" if input.get("params").is_none_or(|v| only(v, &[])) => Some(Challenge::Roots),
+        "sampling/createMessage" => {
+            let p = input.get("params")?;
+            if !only(p, &["messages", "maxTokens"]) { return None; }
+            let Value::Array(messages) = p.get("messages")? else { return None; };
+            let [m] = messages.as_slice() else { return None; };
+            if !only(m, &["role", "content"]) { return None; }
+            let Value::Number(raw) = p.get("maxTokens")? else { return None; };
+            let max = raw.parse::<u32>().ok()?;
+            if !(1..=1024).contains(&max) { return None; }
+            Some(Challenge::Sample(text(m, "user")?.to_string(), max))
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn roots(v: &Value<'_>) -> Option<Decision> {
+    if !only(v, &["roots"]) { return None; }
+    let Value::Array(items) = v.get("roots")? else { return None; };
+    if items.len() > 16 { return None; }
+    let mut list = Vec::new();
+    for item in items {
+        let uri = item.text("uri")?;
+        if !only(item, &["uri"]) || !uri.starts_with("file:///") || !bounded(uri)
+            || !crate::template::uri(uri) || list.iter().any(|u| u == uri) { return None; }
+        list.push(uri.to_string());
+    }
+    Some(Decision::Roots(list))
+}
+
+pub(super) fn answer(v: &Value<'_>) -> Option<Decision> {
+    let model = v.text("model")?;
+    if !only(v, &["model", "role", "content"]) || model.is_empty() || model.len() > 128 { return None; }
+    Some(Decision::Sample(model.to_string(), text(v, "assistant")?.to_string()))
+}

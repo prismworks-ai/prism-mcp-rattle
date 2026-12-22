@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability privately
+    url: https://github.com/prismworks-ai/prism-mcp-rattle/security/advisories/new
+    about: Use a private advisory for suspected vulnerabilities or sensitive reports.
+  - name: Setup and troubleshooting
+    url: https://github.com/prismworks-ai/prism-mcp-rattle/blob/main/docs/setup.md
+    about: Review Docker, platform and compiler prerequisites before opening a setup issue.

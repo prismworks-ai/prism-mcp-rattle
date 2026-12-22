@@ -1,0 +1,393 @@
+//! Synthetic, offline host and adversarial interaction tests. No browser, URL fetch or credentials.
+#![dialect(Rust)]
+
+use crate::catalog::{self, Context, Scalar};
+use crate::catalog_demo::{grant_until, lookup, INPUT, OUTPUT};
+use crate::client::{Client, Contract, Error, Fetch, Query, Reply};
+use crate::interactions::{Broadcast, Challenge, Change, Decision, Step};
+use crate::json;
+use crate::primitive_demo::{service, settings};
+use crate::primitives::Operation;
+use crate::server::Driver;
+
+const SCHEMA: &str = r#"{"type":"object","properties":{"confirm":{"type":"boolean"}},"required":["confirm"]}"#;
+const URL: &str = "https://example.invalid/review";
+const GUIDE: &str = "stock://guide";
+
+fn gate(ctx: &Context, method: &str, params: &str) -> Step {
+    assert!(!params.contains("requestState") && !params.contains("inputResponses"));
+    assert!(matches!(method, "tools/call" | "resources/read" | "prompts/get"));
+    if ctx.inputs.is_empty() {
+        return Step::Ask(vec![(
+            "review".to_string(),
+            Challenge::Form("Review?".to_string(), SCHEMA.to_string()),
+        )]);
+    }
+    let Decision::Submit(data) = &ctx.inputs[0].1 else {
+        return Step::Deny;
+    };
+    if data != &vec![("confirm".to_string(), Scalar::Boolean(true))] {
+        return Step::Deny;
+    }
+    if ctx.inputs.len() == 1 {
+        return Step::Ask(vec![("outside".to_string(), Challenge::Url("Visit?".to_string(), URL.to_string()))]);
+    }
+    // Synthetic identity check only. A real application checks its own
+    // external completion record before authorizing this operation.
+    if ctx.subject == 42 && ctx.inputs[1].1 == Decision::Opened {
+        Step::Proceed
+    } else {
+        Step::Deny
+    }
+}
+
+fn allow(ctx: &Context, change: &Change) -> bool {
+    ctx.subject == 42 && !matches!(change, Change::Prompts)
+}
+fn setup(client: Client) -> Client {
+    let mut client = client.with_elicitation(true, vec!["https://example.invalid".to_string()]).unwrap();
+    client
+}
+fn answer(client: &mut Client, id: u64, event: Reply, choice: Decision) -> u64 {
+    let Reply::Input(items) = event else {
+        panic!("missing challenge");
+    };
+    assert_eq!(items.len(), 1);
+    let answers = vec![(items[0].0.clone(), choice)];
+    let retry = client.respond(id, answers).unwrap();
+    assert!(retry > id);
+    assert!(matches!(client.respond(id, vec![]), Err(Error::Stale)));
+    retry
+}
+
+fn yes() -> Decision {
+    Decision::Submit(vec![("confirm".to_string(), Scalar::Boolean(true))])
+}
+
+fn exchange(driver: &mut Driver<'_>, client: &mut Client) -> Result<Reply, Error> {
+    let frame = client.take_frame().unwrap();
+    let result = driver.receive(&frame).unwrap().or_else(|| driver.step().unwrap()).unwrap();
+    client.receive(&result).unwrap().unwrap().result
+}
+
+fn request(client: &mut Client) -> u64 {
+    let tool = Contract::compile("stock.lookup", INPUT, Some(OUTPUT)).unwrap();
+    client.call_json(&tool, r#"{"sku":"A17"}"#, 5000, false).unwrap()
+}
+
+fn attempts() {
+    let catalog = catalog::freeze(1, vec![lookup()], |c| grant_until(c, c.context.deadline)).unwrap();
+    let service = service();
+    let driver =
+        Driver::with_service(Some(&catalog), settings(), &service).unwrap().with_paging(1, 60000, 5000).unwrap();
+    let mut driver = driver.with_interactions(gate).unwrap();
+    let mut disabled = Client::new();
+    request(&mut disabled);
+    assert!(matches!(exchange(&mut driver, &mut disabled), Err(Error::Protocol(-32021))));
+    let mut client = setup(Client::new());
+    let id = request(&mut client);
+    let form = exchange(&mut driver, &mut client).unwrap();
+    let Reply::Input(items) = &form else {
+        panic!("missing form");
+    };
+    assert!(matches!(
+        client.respond(id, vec![(items[0].0.clone(), Decision::Submit(vec![]))]),
+        Err(Error::Input(_))
+    ));
+    assert!(matches!(client.respond(id, vec![("wrong".to_string(), yes())]), Err(Error::Input(_))));
+    assert!(client.take_frame().is_none());
+    let retry = answer(&mut client, id, form, yes());
+    let url = exchange(&mut driver, &mut client).unwrap();
+    answer(&mut client, retry, url, Decision::Opened);
+    let frame = client.take_frame().unwrap();
+    let reply = driver.receive(&frame).unwrap();
+    assert!(reply.is_none());
+    let final_result = driver.step().unwrap().unwrap();
+    assert!(matches!(client.receive(&final_result).unwrap().unwrap().result, Ok(Reply::Output(_))));
+    rejected(&mut driver, &frame.replace(r#""id":3"#, r#""id":9"#));
+    for action in [
+        Decision::Decline,
+        Decision::Cancel,
+        Decision::Submit(vec![("confirm".to_string(), Scalar::Boolean(false))]),
+    ] {
+        let id = request(&mut client);
+        let form = exchange(&mut driver, &mut client).unwrap();
+        answer(&mut client, id, form, action);
+        assert!(matches!(exchange(&mut driver, &mut client), Err(Error::Protocol(-32602))));
+        assert!(driver.step().unwrap().is_none());
+    }
+    for op in [
+        Operation::Read(GUIDE.to_string()),
+        Operation::Get("lookup".to_string(), vec![("sku".to_string(), "A17".to_string())]),
+    ] {
+        let id = client.request(&op, 5000).unwrap();
+        let form = exchange(&mut driver, &mut client).unwrap();
+        let retry = answer(&mut client, id, form, yes());
+        let url = exchange(&mut driver, &mut client).unwrap();
+        answer(&mut client, retry, url, Decision::Opened);
+        assert!(matches!(exchange(&mut driver, &mut client), Ok(Reply::Answer(_))));
+    }
+    assert!(matches!(client.fetch(Query::Read(GUIDE.to_string()), 5000), Ok(Fetch::Pending(_))));
+    assert!(matches!(exchange(&mut driver, &mut client), Ok(Reply::Input(_))));
+    client.close();
+    driver.shutdown();
+}
+
+fn rejected(driver: &mut Driver<'_>, frame: &str) {
+    assert!(driver.receive(frame).unwrap().unwrap().contains(r#""code":-32602"#));
+    assert!(driver.step().unwrap().is_none());
+}
+
+fn parallel() {
+    let service = service();
+    for _ in 0..32 {
+        let mut driver =
+            Driver::with_service(None, settings(), &service).unwrap().with_interactions(gate).unwrap();
+        let mut other = settings();
+        other.subject = 71;
+        let mut foreign = Driver::with_service(None, other, &service).unwrap().with_interactions(gate).unwrap();
+        let mut client = setup(Client::new());
+        let a = client.request(&Operation::Read(GUIDE.to_string()), 5000).unwrap();
+        let b = client
+            .request(&Operation::Get("lookup".to_string(), vec![("sku".to_string(), "A17".to_string())]), 5000)
+            .unwrap();
+        let first = exchange(&mut driver, &mut client).unwrap();
+        let second = exchange(&mut driver, &mut client).unwrap();
+        answer(&mut client, b, second, yes());
+        answer(&mut client, a, first, yes());
+        let b = client.take_frame().unwrap();
+        let a = client.take_frame().unwrap();
+        let state = |frame: &str| {
+            json::decode(frame).unwrap().get("params").unwrap().text("requestState").unwrap().to_string()
+        };
+        rejected(&mut foreign, &a);
+        rejected(&mut driver, &a.replace(&state(&a), &state(&b)));
+        rejected(&mut driver, &b);
+        driver.invalidate();
+        rejected(&mut driver, &a);
+        driver.shutdown();
+        assert!(driver.receive(&a).is_err());
+        assert_eq!(client.close().len(), 2);
+    }
+}
+
+fn load_shed(ctx: &Context, _: &str, _: &str) -> Step {
+    if ctx.round == 0 {
+        Step::Ask(Vec::new())
+    } else {
+        Step::Proceed
+    }
+}
+
+fn boundaries() {
+    let service = service();
+    for change in 0..6 {
+        let mut driver =
+            Driver::with_service(None, settings(), &service).unwrap().with_interactions(load_shed).unwrap();
+        let mut client = Client::new();
+        let Fetch::Pending(id) = client.fetch(Query::Read(GUIDE.to_string()), 5000).unwrap() else {
+            panic!("cache");
+        };
+        let paused = exchange(&mut driver, &mut client).unwrap();
+        assert!(matches!(paused,Reply::Input(q) if q.is_empty()));
+        if change == 0 {
+            assert!(client.cancel(id).unwrap());
+            assert!(matches!(client.respond(id, vec![]), Err(Error::Stale)));
+            continue;
+        }
+        client.respond(id, vec![]).unwrap();
+        let frame = client.take_frame().unwrap();
+        match change {
+            1 => rejected(&mut driver, &frame.replace(GUIDE, "stock://items/A17")),
+            2 => rejected(&mut driver, &frame.replace("prism-mcp-rattle", "changed-client")),
+            3 => rejected(&mut driver, &frame.replace(r#""id":2"#, r#""id":1"#)),
+            4 => {
+                assert!(driver.receive(&frame).unwrap().is_none());
+                driver.invalidate();
+                assert!(driver.step().unwrap().unwrap().contains("-32602"));
+            }
+            _ => {
+                assert!(driver.receive(&frame).unwrap().is_none());
+                let response = driver.step().unwrap().unwrap().replace(r#""ttlMs":0"#, r#""ttlMs":20000"#);
+                assert!(matches!(client.receive(&response).unwrap().unwrap().result, Ok(Reply::Answer(_))));
+                assert!(matches!(client.fetch(Query::Read(GUIDE.to_string()), 5000), Ok(Fetch::Pending(_))));
+            }
+        }
+    }
+    let mut service = crate::primitive_demo::service();
+    service.authorize = |_, _, _| Some(50);
+    let mut driver =
+        Driver::with_service(None, settings(), &service).unwrap().with_interactions(load_shed).unwrap();
+    let mut client = Client::new();
+    let id = client.request(&Operation::Read(GUIDE.to_string()), 5000).unwrap();
+    assert!(matches!(exchange(&mut driver, &mut client), Ok(Reply::Input(_))));
+    client.respond(id, vec![]).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(65));
+    rejected(&mut driver, &client.take_frame().unwrap());
+}
+
+fn malformed() {
+    for bad in [
+        "http://example.invalid",
+        "https://example.invalid@other.invalid/",
+        "https://example.invalid:443/",
+        "https://example.invalid.evil/",
+        "https://example.invalid\\@evil.invalid",
+    ] {
+        let mut client = setup(Client::new());
+        request(&mut client);
+        client.take_frame().unwrap();
+        let frame = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"result":{{"resultType":"input_required","inputRequests":{{"k":{{"method":"elicitation/create","params":{{"mode":"url","message":"Visit?","url":{}}}}}}}}}}}"#,
+            crate::interactions::quote(bad)
+        );
+        assert!(client.receive(&frame).unwrap().unwrap().result.is_err());
+        assert!(client.take_frame().is_none());
+    }
+    let mut client = setup(Client::new());
+    let mut id = request(&mut client);
+    for n in 0..6 {
+        let request = client.take_frame().unwrap();
+        if n > 0 {
+            assert!(request.contains(r#""requestState":"opaque\"value""#));
+        }
+        let frame = format!(
+            r#"{{"jsonrpc":"2.0","id":{},"result":{{"resultType":"input_required","requestState":"opaque\"value"}}}}"#,
+            id
+        );
+        let event = client.receive(&frame).unwrap().unwrap();
+        if n == 5 {
+            assert!(matches!(event.result, Err(Error::Unsupported)));
+            break;
+        }
+        assert!(matches!(event.result,Ok(Reply::Input(q)) if q.is_empty()));
+        id = client.respond(id, vec![]).unwrap();
+    }
+    assert!(client.take_frame().is_none());
+    let mut client = setup(Client::new());
+    let id = request(&mut client);
+    client.take_frame().unwrap();
+    let input = r#"{"jsonrpc":"2.0","id":1,"result":{"resultType":"input_required","inputRequests":{"k":{"method":"elicitation/create","params":{"message":"Confirm","requestedSchema":{"type":"object","properties":{}}}}}}}"#;
+    let form = client.receive(input).unwrap().unwrap().result.unwrap();
+    answer(&mut client, id, form, Decision::Cancel);
+    assert!(!client.take_frame().unwrap().contains("requestState"));
+}
+
+fn streams() {
+    let catalog = catalog::freeze(1, vec![lookup()], |_| None).unwrap();
+    let service = service();
+    let driver = Driver::with_service(Some(&catalog), settings(), &service).unwrap();
+    let mut driver = driver.with_subscriptions(allow, None).unwrap();
+    let mut client = Client::new();
+    client.discover(5000).unwrap();
+    assert!(
+        matches!(exchange(&mut driver,&mut client),Ok(Reply::Capabilities(f)) if f.tool_changes && f.resource_updates)
+    );
+    let id = client.listen(vec![Change::Tools], 5000).unwrap();
+    let uri = Change::Resource(GUIDE.to_string());
+    let second = client
+        .listen(vec![Change::Prompts, uri.clone(), Change::Resource("stock://hidden".to_string())], 5000)
+        .unwrap();
+    assert!(matches!(exchange(&mut driver,&mut client),Ok(Reply::Listening(v)) if v==vec![Change::Tools]));
+    assert!(matches!(exchange(&mut driver,&mut client),Ok(Reply::Listening(v)) if v==vec![uri.clone()]));
+    let frames = driver.publish(Change::Tools).unwrap();
+    assert_eq!(frames.len(), 1);
+    let event = client.receive(&frames[0]).unwrap().unwrap();
+    assert_eq!(event.id, id);
+    assert!(matches!(event.result, Ok(Reply::Changed(Change::Tools))));
+    assert!(driver.publish(Change::Prompts).unwrap().is_empty());
+    let frames = driver.publish(uri).unwrap();
+    assert_eq!(client.receive(&frames[0]).unwrap().unwrap().id, second);
+    client.cancel(id).unwrap();
+    driver.receive(&client.take_frame().unwrap()).unwrap();
+    assert!(driver.publish(Change::Tools).unwrap().is_empty());
+    let filters = client.subscriptions();
+    assert_eq!(filters.len(), 1);
+    let endings = driver.end_subscriptions();
+    assert_eq!(endings.len(), 1);
+    assert!(matches!(client.receive(&endings[0]).unwrap().unwrap().result, Ok(Reply::Ended)));
+    assert!(client.subscriptions().is_empty());
+    assert!(driver.end_subscriptions().is_empty());
+    client.close();
+    driver.shutdown();
+    for _ in 0..64 {
+        let mut fresh = Client::new();
+        let mut driver =
+            Driver::with_service(None, settings(), &service).unwrap().with_subscriptions(allow, None).unwrap();
+        for filter in &filters {
+            fresh.listen(filter.clone(), 5000).unwrap();
+            assert!(matches!(exchange(&mut driver, &mut fresh), Ok(Reply::Listening(_))));
+        }
+        driver.shutdown();
+        assert!(driver.end_subscriptions().is_empty());
+        fresh.close();
+        assert!(fresh.subscriptions().is_empty());
+    }
+}
+
+fn hostile_streams() {
+    let catalog = catalog::freeze(1, vec![lookup()], |_| None).unwrap();
+    let mut driver =
+        Driver::new(&catalog, settings()).unwrap().with_subscriptions(|ctx, _| ctx.attempt == 1, None).unwrap();
+    let mut client = Client::new();
+    client.listen(vec![Change::Tools], 5000).unwrap();
+    assert!(matches!(exchange(&mut driver, &mut client), Ok(Reply::Listening(_))));
+    let revoked = driver.publish(Change::Tools).unwrap();
+    assert!(matches!(client.receive(&revoked[0]).unwrap().unwrap().result, Ok(Reply::Ended)));
+    assert!(driver.end_subscriptions().is_empty());
+    let premature = r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":1}}}"#;
+    let ack = r#"{"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":1},"notifications":{"promptsListChanged":true}}}"#;
+    for frame in [premature, ack] {
+        let mut client = Client::new();
+        client.listen(vec![Change::Tools], 5000).unwrap();
+        client.take_frame().unwrap();
+        assert!(client.receive(&frame.replace(":1}", ":\"1\"}")).unwrap().is_none());
+        assert!(matches!(client.receive(frame).unwrap().unwrap().result, Err(Error::Malformed)));
+        assert!(client.take_frame().unwrap().contains("notifications/cancelled"));
+    }
+}
+
+pub(super) fn check() {
+    attempts();
+    parallel();
+    boundaries();
+    malformed();
+    streams();
+    hostile_streams();
+    crate::stdio::check_backpressure();
+    println!("interactions: ok");
+}
+
+pub(super) fn server() {
+    let mut tool = lookup();
+    tool.handler = |ctx, input| {
+        assert_eq!(ctx.inputs.len(), 2);
+        eprintln!("interaction-entry");
+        (lookup().handler)(ctx, input)
+    };
+    let catalog = catalog::freeze(1, vec![tool], |c| grant_until(c, c.context.deadline)).unwrap();
+    let driver = Driver::new(&catalog, settings())
+        .unwrap()
+        .with_interactions(gate)
+        .unwrap()
+        .with_subscriptions(allow, Some(|| Some(Broadcast::End)))
+        .unwrap();
+    if driver.serve_stdio().is_err() {
+        std::process::exit(1);
+    }
+}
+
+pub(super) fn client() {
+    let mut client = setup(Client::stdio().unwrap());
+    let id = request(&mut client);
+    let form = client.next_event().unwrap().unwrap().result.unwrap();
+    let id = answer(&mut client, id, form, yes());
+    let url = client.next_event().unwrap().unwrap().result.unwrap();
+    answer(&mut client, id, url, Decision::Opened);
+    assert!(matches!(client.next_event().unwrap().unwrap().result, Ok(Reply::Output(_))));
+    client.listen(vec![Change::Tools], 5000).unwrap();
+    assert!(matches!(client.next_event().unwrap().unwrap().result, Ok(Reply::Listening(_))));
+    assert!(matches!(client.next_event().unwrap().unwrap().result, Ok(Reply::Ended)));
+    assert!(client.close().is_empty());
+    eprintln!("--client-interactions ok");
+}

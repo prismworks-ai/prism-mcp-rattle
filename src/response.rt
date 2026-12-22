@@ -1,0 +1,192 @@
+//! Interpret a peer response in the context of exactly one originating request.
+#![dialect(Rust)]
+
+use crate::envelope::{classify, Kind};
+use crate::json::Value;
+use crate::metadata;
+use crate::protocol::{Id, Request};
+use crate::wire::{Method, REVISION};
+
+// Successful correlation is separate from a successful operation. Retain the
+// original payload, including opaque data, behind each typed outcome.
+pub(super) enum Outcome<'a> {
+    Complete(&'a Value<'a>),
+    ToolError(&'a Value<'a>),
+    InputRequired(&'a Value<'a>),
+    PeerError(PeerCode, &'a Value<'a>),
+}
+
+pub(super) enum PeerCode {
+    Parse, InvalidRequest, MethodNotFound, InvalidParams, Internal,
+    HeaderMismatch, Capability, Version, Other,
+}
+
+impl PeerCode {
+    pub(super) fn rule(&self) -> &'static str {
+        match self {
+            Self::Parse => "peer_parse",
+            Self::InvalidRequest => "peer_request",
+            Self::MethodNotFound => "peer_method",
+            Self::InvalidParams => "peer_params",
+            Self::Internal => "peer_internal",
+            Self::HeaderMismatch => "peer_header",
+            Self::Capability => "peer_capability",
+            Self::Version => "peer_version",
+            Self::Other => "peer_other",
+        }
+    }
+}
+
+// Stable, local diagnostics contain a rule and a JSON Pointer, never peer text.
+type Diagnostic = (&'static str, &'static str);
+
+fn versions(value: &Value<'_>, key: &str) -> bool {
+    matches!(value.get(key), Some(Value::Array(items)) if !items.is_empty()
+        && items.iter().all(|v| matches!(v, Value::Text(_))))
+}
+
+fn peer_code(error: &Value<'_>) -> Result<PeerCode, Diagnostic> {
+    let Some(Value::Number(code)) = error.get("code") else {
+        return Err(("error_code", "/error/code"));
+    };
+    let bad_data = ("error_data", "/error/data");
+    Ok(match *code {
+        "-32700" => PeerCode::Parse,
+        "-32600" => PeerCode::InvalidRequest,
+        "-32601" => PeerCode::MethodNotFound,
+        "-32602" => PeerCode::InvalidParams,
+        "-32603" => PeerCode::Internal,
+        "-32020" => PeerCode::HeaderMismatch,
+        "-32021" => {
+            let caps = error.get("data").and_then(|v| v.get("requiredCapabilities")).ok_or(bad_data)?;
+            if !metadata::capabilities_valid(caps) { return Err(bad_data); }
+            PeerCode::Capability
+        }
+        "-32022" => {
+            let data = error.get("data").ok_or(bad_data)?;
+            if data.text("requested") != Some(REVISION) || !versions(data, "supported") {
+                return Err(bad_data);
+            }
+            PeerCode::Version
+        }
+        _ => PeerCode::Other,
+    })
+}
+
+fn input_supported(input: &Value<'_>, form: bool, url: bool) -> bool {
+    if input.get("id").is_some() || input.get("jsonrpc").is_some() { return false; }
+    match input.text("method") {
+        Some("elicitation/create") => {
+            let Some(params) = input.get("params") else { return false; };
+            if params.text("message").is_none() || !params.optional_text("mode") { return false; }
+            match params.text("mode").unwrap_or("form") {
+                "url" => url && params.text("url").is_some(),
+                "form" => {
+                    let Some(schema) = params.get("requestedSchema") else { return false; };
+                    form && schema.text("type") == Some("object")
+                        && matches!(schema.get("properties"), Some(Value::Object(_)))
+                }
+                _ => false,
+            }
+        }
+        // Deprecated sampling and roots require an opt-in adapter.
+        _ => false,
+    }
+}
+
+fn check_input(request: &Request<'_>, result: &Value<'_>) -> Result<(), Diagnostic> {
+    if !matches!(request.method, Method::CallTool | Method::ReadResource | Method::GetPrompt) {
+        return Err(("input_not_allowed", "/result/resultType"));
+    }
+    if !result.optional_text("requestState") {
+        return Err(("request_state", "/result/requestState"));
+    }
+    let invalid = ("input_requests", "/result/inputRequests");
+    match result.get("inputRequests") {
+        None if result.get("requestState").is_some() => Ok(()),
+        Some(Value::Object(entries)) if !entries.is_empty() => {
+            // Resolve once, outside the peer-sized input loop.
+            let caps = request.meta.capabilities;
+            let elicit = caps.get("elicitation");
+            let url = elicit.is_some_and(|e| e.get("url").is_some());
+            let form = elicit.is_some_and(|e| e.get("form").is_some() || !url);
+            for (_, input) in entries {
+                if input_supported(input, form, url) { continue; }
+                let allowed = match input.text("method") {
+                    Some("roots/list") => caps.get("roots").is_some(),
+                    Some("sampling/createMessage") => caps.get("sampling").is_some(),
+                    _ => false,
+                };
+                if !allowed || crate::deprecated::parse(input).is_none() { return Err(invalid); }
+            }
+            Ok(())
+        }
+        _ => Err(invalid),
+    }
+}
+
+fn cache_fields(result: &Value<'_>) -> bool {
+    matches!(result.text("cacheScope"), Some("public" | "private"))
+        && matches!(result.get("ttlMs"), Some(Value::Number(s))
+            if s.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn complete<'a>(request: &Request<'_>, result: &'a Value<'a>) -> Result<Outcome<'a>, Diagnostic> {
+    let invalid = ("result_shape", "/result");
+    match request.method {
+        Method::SubscriptionsListen => {
+            if !crate::streams::subscription(result).is_some_and(|id| request.id.matches(id)) {return Err(invalid);}
+        }
+        Method::Discover => {
+            if result.get("nextCursor").is_some() || !cache_fields(result) || !versions(result, "supportedVersions")
+                || !matches!(result.get("capabilities"), Some(Value::Object(_)))
+                || !result.optional_text("instructions") { return Err(invalid); }
+        }
+        Method::ListTools => {
+            let Some(Value::Array(tools)) = result.get("tools") else { return Err(invalid); };
+            if !cache_fields(result) || !result.optional_text("nextCursor") { return Err(invalid); }
+            for tool in tools {
+                if tool.text("name").is_none()
+                    || tool.get("inputSchema").and_then(|s| s.text("type")) != Some("object") {
+                    return Err(invalid);
+                }
+            }
+        }
+        Method::CallTool => {
+            crate::primitive_wire::blocks(result).map_err(|_|invalid)?;
+            match result.get("isError") {
+                Some(Value::Bool(true)) => return Ok(Outcome::ToolError(result)),
+                Some(Value::Bool(false)) | None => {}
+                _ => return Err(("tool_error_flag", "/result/isError")),
+            }
+        }
+        _ => {
+            if matches!(request.method, Method::ListResources | Method::ListResourceTemplates |
+                Method::ListPrompts | Method::ReadResource) && !cache_fields(result) {return Err(invalid);}
+            let op = crate::primitive_wire::operation(&request.method,request.params).map_err(|_|invalid)?;
+            crate::primitive_wire::answer(&op,result).map_err(|_|invalid)?;
+        }
+    }
+    Ok(Outcome::Complete(result))
+}
+
+pub(super) fn read<'a>(request: &Request<'a>, value: &'a Value<'a>) -> Result<Outcome<'a>, Diagnostic> {
+    let kind = classify(value);
+    if !matches!(kind, Kind::Result | Kind::Error) { return Err(("response_envelope", "")); }
+    let id = value.get("id").and_then(Id::parse).ok_or(("response_id", "/id"))?;
+    if !request.id.matches(id) { return Err(("correlation", "/id")); }
+    if let Some(error) = value.get("error") {
+        return Ok(Outcome::PeerError(peer_code(error)?, error));
+    }
+    let result = value.get("result").ok_or(("result_shape", "/result"))?;
+    if !metadata::result_valid(result) { return Err(("result_metadata", "/result/_meta")); }
+    match result.text("resultType") {
+        Some("complete") => complete(request, result),
+        Some("input_required") => {
+            check_input(request, result)?;
+            Ok(Outcome::InputRequired(result))
+        }
+        Some(_) => Err(("unknown_result", "/result/resultType")),
+        None => Err(("result_type", "/result/resultType")),
+    }
+}

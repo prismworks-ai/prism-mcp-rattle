@@ -1,0 +1,1491 @@
+//! Pinned synchronous MCP client. A connection owns its IDs, deadlines and plans.
+#![dialect(Rust)]
+
+use crate::catalog::{self, Record, SchemaError};
+use crate::client_io::{Pipes, Write};
+use crate::envelope::{self, Kind};
+use crate::interactions::{Challenge, Change, Decision};
+use crate::json::{self, Value};
+use crate::primitive_wire;
+use crate::primitives::{Answer, Block, Content, Features, Operation};
+use crate::protocol::{self, Id, Inbound};
+use crate::response::{self, Outcome};
+use crate::rounds::{self, Pause};
+use crate::schema::{self, Plan};
+use crate::streams::{self, Listener};
+use crate::wire::{Method, REVISION};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::Instant;
+
+/// Local and remote failure categories. Never automatically replay a submitted call.
+#[derive(Debug, PartialEq)]
+pub enum Error {
+    /// Local queue capacity or request ID space exhausted. No new call was sent.
+    Busy,
+    /// Invalid or unsupported contract. Inspection may include peer-supplied keywords.
+    Schema(SchemaError),
+    /// Local arguments failed before submission.
+    Input(&'static str),
+    /// Reply failed the requested output contract. Effects may have occurred.
+    Output(&'static str),
+    /// The peer reported a JSON-RPC error.
+    Protocol(i64),
+    /// Invalid message, result tag or response shape.
+    Malformed,
+    /// A query was invalidated before its response arrived.
+    Stale,
+    /// Unsupported revision, capability, size or continuation.
+    Unsupported,
+    /// Deadline elapsed. The remote execution status is unknown.
+    Timeout,
+    /// Peer EOF, framing, write or channel failure. Close and reconcile pending calls.
+    Transport,
+    /// This connection is closed or the operation requires another transport.
+    Closed,
+}
+
+/// Handler-free tool definition. Each submission retains its own output validator.
+pub struct Contract {
+    name: String,
+    input: Plan,
+    output: Option<Arc<Plan>>,
+    schemas: (String, Option<String>),
+}
+
+impl Contract {
+    /// Compile a handler-free tool definition for direct calls.
+    ///
+    /// # Arguments
+    /// Name, object input schema and optional structured output schema in the Draft 2020-12 profile.
+    ///
+    /// # Returns
+    /// An owned contract reusable across submissions.
+    ///
+    /// # Errors
+    /// Schema for invalid names, unsupported features or invalid definitions.
+    ///
+    /// # MCP
+    /// A direct call needs no discovery round trip.
+    ///
+    /// # Verification
+    /// Tested with stock and echo schemas.
+    ///
+    /// # Example
+    /// let tool = Contract::compile("stock.lookup", INPUT, Some(OUTPUT)).unwrap();
+    pub fn compile(name: &str, input: &str, output: Option<&str>) -> Result<Self, Error> {
+        if !catalog::identifier(name) {
+            return Err(Error::Schema(SchemaError::Invalid("tool name")));
+        }
+        let plan = schema::compile(input).map_err(Error::Schema)?;
+        let result = match output {
+            Some(raw) => Some(Arc::new(schema::compile_output(raw).map_err(Error::Schema)?)),
+            None => None,
+        };
+        Ok(Self {
+            name: name.to_string(),
+            input: plan,
+            output: result,
+            schemas: (input.to_string(), output.map(|s| s.to_string())),
+        })
+    }
+
+    /// Read the exact registered name.
+    ///
+    /// # Arguments
+    /// A compiled contract.
+    ///
+    /// # Returns
+    /// Borrowed case-sensitive name.
+    ///
+    /// # Errors
+    /// Infallible.
+    ///
+    /// # MCP
+    /// Select discovered tools by name and local policy.
+    ///
+    /// # Verification
+    /// The tutorial distinguishes two tools with identical schemas.
+    ///
+    /// # Example
+    /// assert_eq!(tool.name(), "stock.lookup");
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Inspect the source schemas retained at compilation.
+    ///
+    /// # Arguments
+    /// A compiled contract.
+    ///
+    /// # Returns
+    /// Input and optional output texts. Discovered JSON is re-encoded.
+    ///
+    /// # Errors
+    /// Infallible.
+    ///
+    /// # MCP
+    /// Peer schemas describe data and grant no authority.
+    ///
+    /// # Verification
+    /// The direct contract preserves both texts.
+    ///
+    /// # Example
+    /// assert_eq!(tool.schemas(), (INPUT, Some(OUTPUT)));
+    pub fn schemas(&self) -> (&str, Option<&str>) {
+        (&self.schemas.0, self.schemas.1.as_deref())
+    }
+}
+
+/// Exact request key within one connection and authorization context.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Query {
+    /// Server discovery.
+    Discover,
+    /// Tools with an optional opaque cursor.
+    Tools(Option<String>),
+    /// Resources with an optional opaque cursor.
+    Resources(Option<String>),
+    /// URI templates with an optional opaque cursor.
+    Templates(Option<String>),
+    /// Prompts with an optional opaque cursor.
+    Prompts(Option<String>),
+    /// The complete, exact resource URI.
+    Read(String),
+}
+
+/// Result of an explicit cache-aware lookup.
+pub enum Fetch {
+    /// Validated local reply with no write and no new request ID.
+    Hit(Reply),
+    /// Submitted request. Await its ordinary terminal event.
+    Pending(u64),
+}
+
+/// Progress, Input, Listening and Changed keep their request pending. Treat all peer text as untrusted.
+pub enum Reply {
+    /// Validated JSON object from a registered extension route.
+    Extension(String),
+    /// Explicit input decisions required. An empty set indicates state-only retry.
+    Input(Vec<(String, Challenge)>),
+    /// Subscription acknowledged with the accepted subset.
+    Listening(Vec<Change>),
+    /// A correlated change from an acknowledged subscription.
+    Changed(Change),
+    /// Subscription ended by the server.
+    Ended,
+    /// The peer offers tools and supports the pinned revision.
+    Discovered,
+    /// Discovery with resource, prompt or completion support.
+    Capabilities(Features),
+    /// Resource, prompt or completion result for the original operation.
+    Answer(Answer),
+    /// Rich tool blocks with optional structured output, checked when a contract exists.
+    Content(Vec<Block>, Option<catalog::Scalar>),
+    /// A tool error containing annotated or non-text blocks.
+    ContentError(Vec<Block>),
+    /// A nonterminal page and the exact query to fetch next. The last page is unwrapped.
+    Page(Box<Reply>, Query),
+    /// One page of compiled tool definitions.
+    Tools(Vec<Contract>),
+    /// Validated structured output for the exact submitted contract.
+    Output(Record),
+    /// Validated non-object structured content, including JSON null.
+    Value(catalog::Scalar),
+    /// Unstructured text blocks for a tool without an output schema.
+    Text(Vec<String>),
+    /// The peer returned isError. This does not establish whether a handler ran.
+    ToolError(Vec<String>),
+    /// Increasing progress, optional total and optional message.
+    Progress(f64, Option<f64>, Option<String>),
+}
+
+/// A progress update or terminal result for one request on this connection.
+pub struct Event {
+    /// Client-generated numeric request ID.
+    pub id: u64,
+    /// Validated reply or a typed failure.
+    pub result: Result<Reply, Error>,
+}
+
+struct Pending {
+    listener: Option<Listener>,
+    pause: Option<Pause>,
+    started: u64,
+    round: usize,
+    bytes: usize,
+    id: u64,
+    frame: String,
+    deadline: u64,
+    active: Arc<AtomicBool>,
+    sent: Arc<AtomicBool>,
+    token: Option<String>,
+    last: Option<f64>,
+    query: Option<Query>,
+    save: bool,
+    stale: bool,
+    superseded: bool,
+    output: Option<Arc<Plan>>,
+}
+
+/// Single-owner connection with eight pending requests and no implicit retries.
+pub struct Client {
+    start: Instant,
+    last_id: u64,
+    capabilities: &'static str,
+    extensions: Option<crate::extensions::Registry>,
+    deprecated: (bool, bool),
+    threshold: Option<&'static str>,
+    logs: Vec<String>,
+    origins: Vec<String>,
+    cache: crate::cache::Cache,
+    pending: Vec<Pending>,
+    outgoing: Vec<Write>,
+    pipes: Option<Pipes>,
+    closed: bool,
+}
+
+fn contracts(value: &Value<'_>) -> Result<Reply, Error> {
+    let Some(Value::Array(items)) = value.get("tools") else {
+        return Err(Error::Malformed);
+    };
+    if items.len() > 64 {
+        return Err(Error::Unsupported);
+    }
+    let mut tools: Vec<Contract> = Vec::new();
+    for tool in items {
+        let name = tool.text("name").ok_or(Error::Malformed)?;
+        if tools.iter().any(|t| t.name() == name) || !tool.optional_text("description") {
+            return Err(Error::Malformed);
+        }
+        let input = tool.get("inputSchema").ok_or(Error::Malformed)?.encode();
+        let output = tool.get("outputSchema").map(|s| s.encode());
+        tools.push(Contract::compile(name, &input, output.as_deref())?);
+    }
+    Ok(Reply::Tools(tools))
+}
+
+fn rich(blocks: &[Block]) -> bool {
+    blocks.iter().any(|b| !matches!(b.content, Content::Text(_)) || !b.attributes.is_empty())
+}
+
+fn text_blocks(result: &Value<'_>) -> Result<Vec<String>, Error> {
+    let Some(Value::Array(items)) = result.get("content") else {
+        return Err(Error::Malformed);
+    };
+    let mut text = Vec::new();
+    for item in items {
+        if item.text("type") != Some("text") {
+            return Err(Error::Unsupported);
+        }
+        text.push(item.text("text").ok_or(Error::Malformed)?.to_string());
+    }
+    Ok(text)
+}
+
+fn interpret(request_frame: &str, output_plan: &Option<Arc<Plan>>, value: &Value<'_>) -> Result<Reply, Error> {
+    // Keep the original prepared request scoped to its response. No current
+    // registry lookup or caller-supplied response schema can redirect it.
+    let original = json::decode(request_frame).map_err(|_| Error::Malformed)?;
+    let Inbound::Request(request) = protocol::receive(&original) else {
+        return Err(Error::Malformed);
+    };
+    let result = match response::read(&request, value).map_err(|_| Error::Malformed)? {
+        Outcome::PeerError(_, error) => {
+            let Some(Value::Number(raw)) = error.get("code") else {
+                return Err(Error::Malformed);
+            };
+            return Err(Error::Protocol(raw.parse::<i64>().map_err(|_| Error::Malformed)?));
+        }
+        Outcome::ToolError(body) => {
+            let blocks = primitive_wire::blocks(body).map_err(|_| Error::Malformed)?;
+            if rich(&blocks) {
+                return Ok(Reply::ContentError(blocks));
+            }
+            return Ok(Reply::ToolError(text_blocks(body)?));
+        }
+        Outcome::InputRequired(_) => return Ok(Reply::Input(Vec::new())),
+        Outcome::Complete(body) => body,
+    };
+    let reply = match request.method {
+        Method::Discover => {
+            let Some(Value::Array(versions)) = result.get("supportedVersions") else {
+                return Err(Error::Malformed);
+            };
+            if !versions.iter().any(|v| matches!(v, Value::Text(s) if s.as_str() == REVISION)) {
+                return Err(Error::Unsupported);
+            }
+            let caps = result.get("capabilities").ok_or(Error::Malformed)?;
+            for key in ["tools", "resources", "prompts", "completions"] {
+                if !caps.optional_object(key) {
+                    return Err(Error::Malformed);
+                }
+            }
+            let flag = |name: &str, field: &str| match caps.get(name).and_then(|v| v.get(field)) {
+                None => Ok(false),
+                Some(Value::Bool(b)) => Ok(*b),
+                _ => Err(Error::Malformed),
+            };
+            let features = Features {
+                tool_changes: flag("tools", "listChanged")?,
+                resource_changes: flag("resources", "listChanged")?,
+                resource_updates: flag("resources", "subscribe")?,
+                prompt_changes: flag("prompts", "listChanged")?,
+                tools: caps.get("tools").is_some(),
+                resources: caps.get("resources").is_some(),
+                prompts: caps.get("prompts").is_some(),
+                completions: caps.get("completions").is_some(),
+            };
+            if features.resources || features.prompts || features.completions || features.tool_changes {
+                Ok(Reply::Capabilities(features))
+            } else if features.tools {
+                Ok(Reply::Discovered)
+            } else {
+                Err(Error::Unsupported)
+            }
+        }
+        Method::ListTools => contracts(result),
+        Method::SubscriptionsListen => Ok(Reply::Ended),
+        Method::CallTool => {
+            let blocks = primitive_wire::blocks(result).map_err(|_| Error::Malformed)?;
+            let output = match output_plan {
+                Some(plan) => Some(
+                    plan.value(result.get("structuredContent").ok_or(Error::Output("missing"))?)
+                        .map_err(Error::Output)?,
+                ),
+                None => result.get("structuredContent").map(schema::typed),
+            };
+            if rich(&blocks) || (output_plan.is_none() && output.is_some()) {
+                return Ok(Reply::Content(blocks, output));
+            }
+            match output {
+                Some(catalog::Scalar::Object(fields)) => Ok(Reply::Output(fields)),
+                Some(other) => Ok(Reply::Value(other)),
+                None => Ok(Reply::Text(text_blocks(result)?)),
+            }
+        }
+        _ => {
+            let op = primitive_wire::operation(&request.method, request.params).map_err(|_| Error::Malformed)?;
+            primitive_wire::answer(&op, result).map(Reply::Answer).map_err(|_| Error::Malformed)
+        }
+    }?;
+    if let Some(cursor) = result.text("nextCursor") {
+        let c = Some(cursor.to_string());
+        let next = match request.method {
+            Method::ListTools => Query::Tools(c),
+            Method::ListResources => Query::Resources(c),
+            Method::ListResourceTemplates => Query::Templates(c),
+            Method::ListPrompts => Query::Prompts(c),
+            _ => return Err(Error::Malformed),
+        };
+        return Ok(Reply::Page(Box::new(reply), next));
+    }
+    Ok(reply)
+}
+
+fn number(value: &Value<'_>) -> Option<f64> {
+    let Value::Number(raw) = value else {
+        return None;
+    };
+    let n = raw.parse::<f64>().ok()?;
+    if n.is_finite() {
+        Some(n)
+    } else {
+        None
+    }
+}
+
+impl Client {
+    /// Create an isolated connection for an application-owned transport.
+    ///
+    /// # Arguments
+    /// No arguments.
+    ///
+    /// # Returns
+    /// An empty driver. Drain take_frame and poll expire between reads.
+    ///
+    /// # Errors
+    /// Infallible.
+    ///
+    /// # MCP
+    /// Use one fresh driver per connection.
+    ///
+    /// # Verification
+    /// In-memory tests interleave unrelated replies.
+    ///
+    /// # Example
+    /// let mut client = Client::new();
+    pub fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            last_id: 0,
+            capabilities: "{}",
+            extensions: None,
+            deprecated: (false,false),
+            threshold: None,
+            logs: Vec::new(),
+            origins: Vec::new(),
+            cache: crate::cache::Cache::new(),
+            pending: Vec::new(),
+            outgoing: Vec::new(),
+            pipes: None,
+            closed: false,
+        }
+    }
+
+    /// Claim stdin and stdout for one session in this process.
+    ///
+    /// # Arguments
+    /// Connect the process pipes first. Reserve stderr for diagnostics.
+    ///
+    /// # Returns
+    /// A driver with bounded background readers and writers.
+    ///
+    /// # Errors
+    /// Transport on worker startup failure. The host must guarantee exclusive use and exit after failure.
+    ///
+    /// # MCP
+    /// Use next_event and close, then exit so the host can reap both processes.
+    ///
+    /// # Verification
+    /// Supervised tests exercise peer EOF and shutdown.
+    ///
+    /// # Example
+    /// let mut client = Client::stdio().unwrap();
+    pub fn stdio() -> Result<Self, Error> {
+        let mut client = Self::new();
+        client.pipes = Some(Pipes::open()?);
+        Ok(client)
+    }
+
+    /// Clear all private cache entries and active page chains.
+    ///
+    /// # Arguments
+    /// None.
+    ///
+    /// # Returns
+    /// No value.
+    ///
+    /// # Errors
+    /// Infallible. Earlier query replies fail with Stale.
+    ///
+    /// # MCP
+    /// Call on local policy changes. Use a new client for a new connection or principal.
+    ///
+    /// # Verification
+    /// Tested while a request is in flight.
+    ///
+    /// # Example
+    /// client.invalidate();
+    pub fn invalidate(&mut self) {
+        self.logs.clear();
+        if let Some(registry) = &mut self.extensions { registry.peer.clear(); }
+        self.cache = crate::cache::Cache::new();
+        for p in &mut self.pending {
+            if p.query.is_some()
+                || p.pause.is_some()
+                || p.round > 0
+                || (self.capabilities != "{}" || self.extensions.is_some() || self.deprecated != (false,false)) && p.listener.is_none()
+            {
+                p.stale = true;
+            }
+        }
+    }
+
+    /// Read one checked, cacheable result or submit an explicit request.
+    ///
+    /// # Arguments
+    /// Exact query and timeout from 1 to 86400000 ms. One client per endpoint and authorization context.
+    ///
+    /// # Returns
+    /// Hit carries a validated local reply. Pending carries a normal request ID.
+    ///
+    /// # Errors
+    /// Busy for concurrent related queries. Input for invalid cursors or arguments. Restart a rejected chain from the first page.
+    ///
+    /// # MCP
+    /// Use the next query from Reply::Page without editing its opaque cursor. Only complete cacheable operations participate.
+    ///
+    /// # Verification
+    /// Local tests cover expiry, isolation, invalidation, replay and all four list methods.
+    ///
+    /// # Example
+    /// let first = client.fetch(Query::Tools(None), 5000).unwrap();
+    pub fn fetch(&mut self, query: Query, timeout_ms: u64) -> Result<Fetch, Error> {
+        if self.closed {
+            return Err(Error::Closed);
+        }
+        if timeout_ms == 0 || timeout_ms > 86_400_000 {
+            return Err(Error::Input("timeout"));
+        }
+        // Drain already received notifications before an idle stdio hit. With
+        // live stdio requests only next_event can safely deliver queued events.
+        let mut reuse = self.pipes.is_none();
+        if self.pipes.is_some() && self.pending.is_empty() {
+            for _ in 0..8 {
+                let read = self.pipes.as_ref().unwrap().read(0);
+                match read {
+                    Ok(Some((at, frame))) => {
+                        if let Err(err) = self.handle(&frame, at) {
+                            self.closed = true;
+                            return Err(err);
+                        }
+                    }
+                    Ok(None) => {
+                        reuse = true;
+                        break;
+                    }
+                    Err(err) => {
+                        self.closed = true;
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        if self
+            .pending
+            .iter()
+            .any(|p| !p.stale && !p.superseded && p.query.as_ref().is_some_and(|q| q.related(&query)))
+        {
+            return Err(Error::Busy);
+        }
+        if reuse {
+            if let Some((request, frame)) = self.cache.hit(&query, self.now()) {
+                let value = json::decode(frame).map_err(|_| Error::Malformed)?;
+                return interpret(request, &None, &value).map(Fetch::Hit);
+            }
+        }
+        self.cache.check(&query)?;
+        let fields = match &query {
+            Query::Read(uri) => primitive_wire::request(&Operation::Read(uri.clone())).map_err(Error::Input)?.1,
+            _ => match query.cursor() {
+                Some(c) => format!(r#","cursor":{}"#, Value::Text(c.to_string()).encode()),
+                None => String::new(),
+            },
+        };
+        self.submit(query.method(), &fields, None, timeout_ms, false, Some(query), true).map(Fetch::Pending)
+    }
+
+    /// Declare supported input modes before the first request.
+    ///
+    /// # Arguments
+    /// Form support and an allowlist of exact lowercase HTTPS origins without a trailing slash. Empty disables URL mode.
+    ///
+    /// # Returns
+    /// A client that exposes validated challenges without opening URLs.
+    ///
+    /// # Errors
+    /// Reject invalid origins, no modes or late configuration.
+    ///
+    /// # MCP
+    /// Every request declares capabilities. Hosts must display the requesting server and obtain explicit consent.
+    ///
+    /// # Verification
+    /// Tested against wrong origins and undeclared modes.
+    ///
+    /// # Example
+    /// let mut client = client.with_elicitation(true, vec!["https://example.invalid".to_string()]).unwrap();
+    pub fn with_elicitation(mut self, forms: bool, origins: Vec<String>) -> Result<Self, Error> {
+        if self.closed
+            || self.last_id != 0
+            || (!forms && origins.is_empty())
+            || origins.len() > 32
+            || origins.iter().any(|o| crate::interactions::origin(o) != Some(o.as_str()))
+        {
+            return Err(Error::Input("elicitation configuration"));
+        }
+        self.capabilities = match (forms, origins.is_empty()) {
+            (true, true) => r#"{"elicitation":{"form":{}}}"#,
+            (false, false) => r#"{"elicitation":{"url":{}}}"#,
+            _ => r#"{"elicitation":{"form":{},"url":{}}}"#,
+        };
+        self.origins = origins;
+        Ok(self)
+    }
+
+    /// Enable explicit extension negotiation on a fresh client.
+    ///
+    /// # Arguments
+    /// Compiled query descriptors. Client handlers are never called.
+    ///
+    /// # Returns
+    /// A client with no peer extensions until successful discovery.
+    ///
+    /// # Errors
+    /// Reject duplicate, closed or late registration.
+    ///
+    /// # MCP
+    /// Send configured extensions on every request.
+    ///
+    /// # Verification
+    /// Tested with different settings, absent peers and invalidation.
+    ///
+    /// # Example
+    /// let mut client = client.with_extensions(Registry::freeze(vec![labels()]).unwrap()).unwrap();
+    pub fn with_extensions(mut self, registry: crate::extensions::Registry) -> Result<Self, Error> {
+        if self.last_id != 0 || self.closed || self.extensions.is_some() { return Err(Error::Unsupported); }
+        self.extensions = Some(registry);
+        Ok(self)
+    }
+
+    /// Issue a negotiated extension query.
+    ///
+    /// # Arguments
+    /// Registered method, input object JSON and timeout in milliseconds.
+    ///
+    /// # Returns
+    /// A request ID for a validated Extension reply.
+    ///
+    /// # Errors
+    /// Missing discovery, unsupported revision, invalid input or ordinary submit failure.
+    ///
+    /// # MCP
+    /// Never downgrade an unsupported query to a core method.
+    ///
+    /// # Verification
+    /// Local tests check both contracts, policy denial and ID correlation.
+    ///
+    /// # Example
+    /// let id = client.extension(METHOD, GOOD, 5000).unwrap();
+    pub fn extension(&mut self, method: &str, input: &str, timeout_ms: u64) -> Result<u64, Error> {
+        let fields = self.extensions.as_ref().ok_or(Error::Unsupported)?.fields(method, input)?;
+        self.submit(method, &fields, None, timeout_ms, false, None, false)
+    }
+
+    /// Enable each deprecated client capability explicitly.
+    ///
+    /// # Arguments
+    /// Roots, single text sampling and optional minimum log severity.
+    ///
+    /// # Returns
+    /// A client that still needs explicit host decisions.
+    ///
+    /// # Errors
+    /// Invalid level, repeated, empty or late configuration.
+    ///
+    /// # MCP
+    /// Embedded requests only. No filesystem, model or logger access.
+    ///
+    /// # Verification
+    /// Exercised with approved data and disabled capabilities.
+    ///
+    /// # Example
+    /// let mut client = client.with_deprecated(true, true, Some("info")).unwrap();
+    pub fn with_deprecated(mut self, roots: bool, sampling: bool, level: Option<&'static str>) -> Result<Self, Error> {
+        if self.last_id != 0 || self.closed || self.deprecated != (false,false) || self.threshold.is_some()
+            || !(roots || sampling || level.is_some()) || level.is_some_and(|s| crate::deprecated::level(s).is_none()) {
+            return Err(Error::Input("deprecated configuration"));
+        }
+        self.deprecated = (roots, sampling);
+        self.threshold = level;
+        Ok(self)
+    }
+
+    /// Drain up to eight untrusted peer log parameter objects.
+    ///
+    /// # Arguments
+    /// No arguments. Render only after redaction.
+    ///
+    /// # Returns
+    /// JSON strings received while an operation was outstanding.
+    ///
+    /// # Errors
+    /// Infallible. Drop excess, oversized and out-of-level messages.
+    ///
+    /// # MCP
+    /// Deprecated notifications/message with explicit logLevel only.
+    ///
+    /// # Verification
+    /// Tests check opt-in and bounded delivery.
+    ///
+    /// # Example
+    /// let logs = client.drain_logs();
+    pub fn drain_logs(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.logs)
+    }
+
+    /// Resume a paused operation after an explicit host decision.
+    ///
+    /// # Arguments
+    /// The paused request ID and exactly one keyed decision per input. Supply an empty list for a state-only retry.
+    ///
+    /// # Returns
+    /// Fresh request ID with the original absolute deadline and output validator.
+    ///
+    /// # Errors
+    /// Invalid answers can be corrected before submission. Stale, expired or consumed IDs cannot resume.
+    ///
+    /// # MCP
+    /// Echo only the latest opaque state. Retried reads cannot populate the cache.
+    ///
+    /// # Verification
+    /// Tests cover replay, invalid forms, decline and cancellation.
+    ///
+    /// # Example
+    /// let retry = client.respond(id, answers).unwrap();
+    pub fn respond(&mut self, id: u64, answers: Vec<(String, Decision)>) -> Result<u64, Error> {
+        if self.closed {
+            return Err(Error::Closed);
+        }
+        let index = self.pending.iter().position(|p| p.id == id && p.pause.is_some()).ok_or(Error::Stale)?;
+        let p = &self.pending[index];
+        if p.stale || p.superseded || self.now() >= p.deadline {
+            self.cancel(id)?;
+            return Err(Error::Stale);
+        }
+        let (method, fields) = p.pause.as_ref().unwrap().retry(&p.frame, &answers)?;
+        let old = self.retire(index);
+        self.submit_until(
+            &method,
+            &fields,
+            old.output,
+            1,
+            old.token.is_some(),
+            old.query,
+            false,
+            Some((old.deadline, old.round + 1, old.bytes)),
+        )
+    }
+
+    /// Open a bounded subscription on this connection.
+    ///
+    /// # Arguments
+    /// Requested changes and a timeout in milliseconds covering the entire subscription.
+    ///
+    /// # Returns
+    /// ID shared by acknowledgement, updates and terminal event.
+    ///
+    /// # Errors
+    /// Invalid filter, timeout or normal submission failure.
+    ///
+    /// # MCP
+    /// Wait for Listening before processing Changed. Cancel by ID.
+    ///
+    /// # Verification
+    /// Tested with concurrent subscriptions and graceful closure.
+    ///
+    /// # Example
+    /// let id = client.listen(vec![Change::Tools], 5000).unwrap();
+    pub fn listen(&mut self, requested: Vec<Change>, timeout_ms: u64) -> Result<u64, Error> {
+        let filter = streams::filter(&requested).ok_or(Error::Input("subscription filter"))?;
+        let id = self.submit(
+            "subscriptions/listen",
+            &format!(r#","notifications":{}"#, filter),
+            None,
+            timeout_ms,
+            false,
+            None,
+            false,
+        )?;
+        self.pending.last_mut().unwrap().listener = Some(Listener { requested, accepted: None });
+        Ok(id)
+    }
+
+    /// Snapshot requested filters for explicit reconnect.
+    ///
+    /// # Arguments
+    /// None.
+    ///
+    /// # Returns
+    /// Requested filters for outstanding streams, including those awaiting acknowledgement.
+    ///
+    /// # Errors
+    /// Infallible. Capture before close.
+    ///
+    /// # MCP
+    /// Create a fresh client and call listen again only under the intended authorization context.
+    ///
+    /// # Verification
+    /// Reconnect tests require new acknowledgements.
+    ///
+    /// # Example
+    /// let filters = client.subscriptions();
+    pub fn subscriptions(&self) -> Vec<Vec<Change>> {
+        self.pending.iter().filter_map(|p| p.listener.as_ref().map(|l| l.requested.clone())).collect()
+    }
+
+    fn notification(&mut self, value: &Value<'_>) -> Result<Option<Event>, Error> {
+        let method = value.text("method").unwrap_or("");
+        let Some(params) = value.get("params") else {
+            return Ok(None);
+        };
+        let cancel = method == "notifications/cancelled";
+        let target =
+            if cancel { params.get("requestId").and_then(Id::parse) } else { streams::subscription(params) };
+        let Some(Id::Integer(raw)) = target else {
+            return Ok(None);
+        };
+        let Ok(id) = raw.parse::<u64>() else {
+            return Ok(None);
+        };
+        let Some(index) = self.pending.iter().position(|p| p.id == id && p.listener.is_some()) else {
+            return Ok(None);
+        };
+        if !self.pending[index].sent.load(Ordering::SeqCst) || self.now() >= self.pending[index].deadline {
+            return Ok(None);
+        }
+        if cancel {
+            self.retire(index);
+            return Ok(Some(Event { id, result: Ok(Reply::Ended) }));
+        }
+        let result = self.pending[index].listener.as_mut().unwrap().event(method, params);
+        if matches!(result, Ok(Reply::Changed(_))) {
+            self.cache.notify(method);
+            for p in &mut self.pending {
+                if p.query.as_ref().is_some_and(|q| q.affected(method)) {
+                    p.stale = true;
+                }
+            }
+        }
+        if result.is_err() {
+            self.cancel(id)?;
+        }
+        Ok(Some(Event { id, result }))
+    }
+
+    fn now(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64
+    }
+
+    fn enqueue(&mut self, write: Write) -> Result<(), Error> {
+        if let Some(pipes) = &self.pipes {
+            return pipes.send(write);
+        }
+        self.outgoing.retain(|item| item.live());
+        if self.outgoing.len() >= 16 {
+            return Err(Error::Busy);
+        }
+        self.outgoing.push(write);
+        Ok(())
+    }
+
+    fn submit(
+        &mut self,
+        method: &str,
+        fields: &str,
+        output: Option<Arc<Plan>>,
+        timeout_ms: u64,
+        progress: bool,
+        query: Option<Query>,
+        save: bool,
+    ) -> Result<u64, Error> {
+        self.submit_until(method, fields, output, timeout_ms, progress, query, save, None)
+    }
+
+    fn submit_until(
+        &mut self,
+        method: &str,
+        fields: &str,
+        output: Option<Arc<Plan>>,
+        timeout_ms: u64,
+        progress: bool,
+        query: Option<Query>,
+        save: bool,
+        resume: Option<(u64, usize, usize)>,
+    ) -> Result<u64, Error> {
+        if self.closed {
+            return Err(Error::Closed);
+        }
+        if self.pending.len() >= 8 {
+            return Err(Error::Busy);
+        }
+        if timeout_ms == 0 || timeout_ms > 86_400_000 {
+            return Err(Error::Input("timeout"));
+        }
+        let id = self.last_id.checked_add(1).ok_or(Error::Busy)?;
+        if id > 9_007_199_254_740_991 {
+            return Err(Error::Busy);
+        }
+        let token = if progress { Some(format!("p-{}", id)) } else { None };
+        let extra = match &token {
+            Some(t) => format!(r#","progressToken":"{}""#, t),
+            None => String::new(),
+        };
+        let mut settings = Vec::new();
+        if self.capabilities != "{}" { settings.push(self.capabilities[1..self.capabilities.len()-1].to_string()); }
+        if let Some(registry) = &self.extensions { settings.push(registry.field()); }
+        if self.deprecated.0 { settings.push(r#""roots":{}"#.to_string()); }
+        if self.deprecated.1 { settings.push(r#""sampling":{}"#.to_string()); }
+        let capabilities = format!("{{{}}}", settings.join(","));
+        let extra = match self.threshold {
+            Some(level) => format!(r#"{},"io.modelcontextprotocol/logLevel":"{}""#, extra, level),
+            None => extra,
+        };
+        let meta = format!(
+            r#"{{"io.modelcontextprotocol/protocolVersion":"{}","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{{"name":"prism-mcp-rattle","version":"0.1.0"}}{}}}"#,
+            REVISION, capabilities, extra
+        );
+        let frame = format!(
+            r#"{{"jsonrpc":"2.0","id":{},"method":"{}","params":{{"_meta":{}{}}}}}"#,
+            id, method, meta, fields
+        );
+        if frame.len() > crate::MAX_MESSAGE_BYTES {
+            return Err(Error::Input("size"));
+        }
+        let now = self.now();
+        let (deadline, round, used) = resume.unwrap_or((now + timeout_ms, 0, 0));
+        let deadline =
+            if (self.capabilities != "{}" || self.deprecated != (false,false)) && matches!(method, "tools/call" | "resources/read" | "prompts/get") {
+                rounds::deadline(now, deadline)
+            } else {
+                deadline
+            };
+        if deadline <= now {
+            return Err(Error::Timeout);
+        }
+        let bytes = used + frame.len();
+        if bytes > crate::MAX_MESSAGE_BYTES {
+            return Err(Error::Input("round budget"));
+        }
+        let active = Arc::new(AtomicBool::new(true));
+        let sent = Arc::new(AtomicBool::new(false));
+        let write =
+            Write { frame: frame.clone(), guard: Some((active.clone(), sent.clone(), self.start, deadline)) };
+        self.last_id = id;
+        if let Err(err) = self.enqueue(write) {
+            if err == Error::Transport {
+                self.closed = true;
+            }
+            return Err(err);
+        }
+        if let Some(key) = &query {
+            if key.cursor().is_none() {
+                self.cache.forget(key);
+                for older in &mut self.pending {
+                    if older.query.as_ref().is_some_and(|q| q.related(key)) {
+                        older.superseded = true;
+                    }
+                }
+            } else {
+                self.cache.resume(key);
+            }
+        }
+        self.pending.push(Pending {
+            listener: None,
+            pause: None,
+            started: now,
+            round,
+            bytes,
+            id,
+            frame,
+            deadline,
+            active,
+            sent,
+            token,
+            last: None,
+            output,
+            query,
+            save,
+            stale: false,
+            superseded: false,
+        });
+        Ok(id)
+    }
+
+    /// Submit a typed resource, prompt or completion request.
+    ///
+    /// # Arguments
+    /// The operation, including all arguments, and a timeout in milliseconds.
+    ///
+    /// # Returns
+    /// The pending ID. A successful response yields Reply::Answer.
+    ///
+    /// # Errors
+    /// Invalid arguments fail locally. Busy, closed and transport errors follow call semantics.
+    ///
+    /// # MCP
+    /// The response is validated against the original request retained for that ID.
+    ///
+    /// # Verification
+    /// Covered by stdio and out-of-order driver tests.
+    ///
+    /// # Example
+    /// let id = client.request(&Operation::Resources, 5000).unwrap();
+    pub fn request(&mut self, operation: &Operation, timeout_ms: u64) -> Result<u64, Error> {
+        let (method, fields) = primitive_wire::request(operation).map_err(Error::Input)?;
+        let query = match operation {
+            Operation::Resources => Some(Query::Resources(None)),
+            Operation::Templates => Some(Query::Templates(None)),
+            Operation::Prompts => Some(Query::Prompts(None)),
+            Operation::Read(uri) => Some(Query::Read(uri.clone())),
+            _ => None,
+        };
+        self.submit(method, &fields, None, timeout_ms, false, query, false)
+    }
+
+    /// Check revision and advertised capabilities without changing connection defaults.
+    ///
+    /// # Arguments
+    /// Timeout in milliseconds from 1 through 86400000.
+    ///
+    /// # Returns
+    /// Request ID. Await Discovered for tools alone or Capabilities for a broader profile.
+    ///
+    /// # Errors
+    /// Input, Busy, Closed or Transport at submission. Unsupported for incompatible profiles in the event.
+    ///
+    /// # MCP
+    /// Sends server/discover with the pinned revision.
+    ///
+    /// # Verification
+    /// Tests cover a compatible server and a revision mismatch.
+    ///
+    /// # Example
+    /// let id = client.discover(5000).unwrap();
+    pub fn discover(&mut self, timeout_ms: u64) -> Result<u64, Error> {
+        self.submit("server/discover", "", None, timeout_ms, false, Some(Query::Discover), false)
+    }
+
+    /// Fetch and compile an entire bounded tool list.
+    ///
+    /// # Arguments
+    /// Timeout in milliseconds from 1 through 86400000.
+    ///
+    /// # Returns
+    /// Request ID. Tools carries at most 64 contracts.
+    ///
+    /// # Errors
+    /// Submission errors as for discover. Duplicate names or unsupported schemas fail the page. Follow Page via fetch.
+    ///
+    /// # MCP
+    /// Sends tools/list without a cursor.
+    ///
+    /// # Verification
+    /// The tutorial calls a discovered tool by name.
+    ///
+    /// # Example
+    /// let id = client.list(5000).unwrap();
+    pub fn list(&mut self, timeout_ms: u64) -> Result<u64, Error> {
+        self.submit("tools/list", "", None, timeout_ms, false, Some(Query::Tools(None)), false)
+    }
+
+    /// Submit typed arguments after local validation.
+    ///
+    /// # Arguments
+    /// Contract, scalar record, timeout in milliseconds and progress opt-in.
+    ///
+    /// # Returns
+    /// ID tied to this invocation and its original output plan.
+    ///
+    /// # Errors
+    /// Input for invalid arguments, size or timeout. Busy, Closed or Transport for submission failure.
+    ///
+    /// # MCP
+    /// Sends tools/call. Timeouts never trigger automatic retries.
+    ///
+    /// # Verification
+    /// The tutorial requires progress and seven available units.
+    ///
+    /// # Example
+    /// let id = client.call(tool, &input, 5000, true).unwrap();
+    pub fn call(
+        &mut self,
+        tool: &Contract,
+        input: &Record,
+        timeout_ms: u64,
+        progress: bool,
+    ) -> Result<u64, Error> {
+        let encoded = tool.input.validate(input).map_err(Error::Input)?;
+        let fields = format!(r#","name":"{}","arguments":{}"#, tool.name(), encoded);
+        self.submit("tools/call", &fields, tool.output.clone(), timeout_ms, progress, None, false)
+    }
+
+    /// Decode JSON through the same contract as a typed call.
+    ///
+    /// # Arguments
+    /// Contract, raw arguments object, timeout in milliseconds and progress opt-in.
+    ///
+    /// # Returns
+    /// The submitted request ID.
+    ///
+    /// # Errors
+    /// Input on invalid JSON or arguments. Other failures match call.
+    ///
+    /// # MCP
+    /// Only validated fields enter the request.
+    ///
+    /// # Verification
+    /// The tutorial verifies one reserved unit and a local type error.
+    ///
+    /// # Example
+    /// let id = client.call_json(reserved, r#"{"sku":"B42"}"#, 5000, false).unwrap();
+    pub fn call_json(
+        &mut self,
+        tool: &Contract,
+        input: &str,
+        timeout_ms: u64,
+        progress: bool,
+    ) -> Result<u64, Error> {
+        let value = json::decode(input).map_err(|_| Error::Input("json"))?;
+        tool.input.check(&value).map_err(Error::Input)?;
+        let fields = format!(r#","name":"{}","arguments":{}"#, tool.name(), value.encode());
+        self.submit("tools/call", &fields, tool.output.clone(), timeout_ms, progress, None, false)
+    }
+
+    /// Take the next live outbound message for a custom transport.
+    ///
+    /// # Arguments
+    /// An in-memory connection. Write each returned message once in order.
+    ///
+    /// # Returns
+    /// One JSON message without the newline, or None.
+    ///
+    /// # Errors
+    /// On write failure close the connection and reconcile uncertain outcomes.
+    ///
+    /// # MCP
+    /// Taking the frame starts possible delivery. Never replay it automatically.
+    ///
+    /// # Verification
+    /// Tests observe tokens and suppression of canceled writes.
+    ///
+    /// # Example
+    /// let frame = client.take_frame().unwrap();
+    pub fn take_frame(&mut self) -> Option<String> {
+        if self.closed {
+            return None;
+        }
+        while !self.outgoing.is_empty() {
+            let write = self.outgoing.remove(0);
+            if write.begin() {
+                return Some(write.frame);
+            }
+        }
+        None
+    }
+
+    fn retire(&mut self, index: usize) -> Pending {
+        let pending = self.pending.remove(index);
+        pending.active.store(false, Ordering::SeqCst);
+        pending
+    }
+
+    /// Stop tracking a request and attempt to notify the peer.
+    ///
+    /// # Arguments
+    /// ID returned by this connection.
+    ///
+    /// # Returns
+    /// True for a pending request. False for unknown or retired IDs.
+    ///
+    /// # Errors
+    /// Closed or a queue failure. On failure close and reconcile.
+    ///
+    /// # MCP
+    /// Cancellation is advisory. It cannot undo effects.
+    ///
+    /// # Verification
+    /// Tests cover pending, unsent and repeated cancellations.
+    ///
+    /// # Example
+    /// assert!(client.cancel(id).unwrap());
+    pub fn cancel(&mut self, id: u64) -> Result<bool, Error> {
+        if self.closed {
+            return Err(Error::Closed);
+        }
+        let Some(index) = self.pending.iter().position(|p| p.id == id) else {
+            return Ok(false);
+        };
+        let pending = &self.pending[index];
+        pending.active.store(false, Ordering::SeqCst);
+        if pending.pause.is_none() && pending.sent.load(Ordering::SeqCst) {
+            let frame = format!(
+                r#"{{"jsonrpc":"2.0","method":"notifications/cancelled","params":{{"requestId":{}}}}}"#,
+                id
+            );
+            if let Err(err) = self.enqueue(Write { frame, guard: None }) {
+                self.closed = true;
+                return Err(err);
+            }
+        }
+        self.pending.remove(index);
+        Ok(true)
+    }
+
+    /// Poll the monotonic clock for elapsed deadlines.
+    ///
+    /// # Arguments
+    /// Call repeatedly until None while pumping a custom transport.
+    ///
+    /// # Returns
+    /// One Timeout event or None. Drain any queued cancellation messages.
+    ///
+    /// # Errors
+    /// Closed or a cancellation queue failure.
+    ///
+    /// # MCP
+    /// Progress never extends a deadline.
+    ///
+    /// # Verification
+    /// The tests cover expiry before and after delivery.
+    ///
+    /// # Example
+    /// let event = client.expire().unwrap().unwrap();
+    pub fn expire(&mut self) -> Result<Option<Event>, Error> {
+        if self.closed {
+            return Err(Error::Closed);
+        }
+        let now = self.now();
+        let Some(id) = self.pending.iter().find(|p| now >= p.deadline).map(|p| p.id) else {
+            return Ok(None);
+        };
+        self.cancel(id)?;
+        Ok(Some(Event { id, result: Err(Error::Timeout) }))
+    }
+
+    fn progress(&mut self, value: &Value<'_>) -> Option<Event> {
+        if value.text("method") != Some("notifications/progress") {
+            return None;
+        }
+        let params = value.get("params")?;
+        let token = params.text("progressToken")?;
+        let now = self.now();
+        let pending = self.pending.iter_mut().find(|p| p.token.as_deref() == Some(token))?;
+        let current = number(params.get("progress")?)?;
+        let total = match params.get("total") {
+            Some(raw) => Some(number(raw)?),
+            None => None,
+        };
+        if pending.pause.is_some()
+            || !pending.sent.load(Ordering::SeqCst)
+            || now >= pending.deadline
+            || pending.last.is_some_and(|n| n >= current)
+            || !params.optional_text("message")
+        {
+            return None;
+        }
+        pending.last = Some(current);
+        let message = params.text("message").map(|s| s.to_string());
+        Some(Event { id: pending.id, result: Ok(Reply::Progress(current, total, message)) })
+    }
+
+    fn handle(&mut self, frame: &str, received: Instant) -> Result<Option<Event>, Error> {
+        let value = json::decode(frame).map_err(|_| Error::Malformed)?;
+        match envelope::classify(&value) {
+            Kind::Notification => {
+                let method = value.text("method").unwrap_or("");
+                if method == "notifications/message" {
+                    if let Some(level) = self.threshold {
+                        if self.logs.len() < 8 && self.pending.iter().any(|p| p.sent.load(Ordering::SeqCst)
+                            && p.listener.is_none() && p.pause.is_none() && !p.stale && self.now() < p.deadline) {
+                            if let Some(msg) = crate::deprecated::read_log(&value, level) { self.logs.push(msg); }
+                        }
+                    }
+                    return Ok(None);
+                }
+                if method == "notifications/progress" {
+                    return Ok(self.progress(&value));
+                }
+                return self.notification(&value);
+            }
+            Kind::Request => return Err(Error::Unsupported),
+            _ => {}
+        }
+        let Some(id) = value.get("id").and_then(Id::parse) else {
+            return Err(Error::Malformed);
+        };
+        let Id::Integer(token) = id else {
+            return Ok(None);
+        };
+        let Ok(id) = token.parse::<u64>() else {
+            return Ok(None);
+        };
+        let Some(index) = self.pending.iter().position(|p| p.id == id) else {
+            return Ok(None);
+        };
+        if !self.pending[index].sent.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        if self.now() >= self.pending[index].deadline {
+            self.cancel(id)?;
+            return Ok(Some(Event { id, result: Err(Error::Timeout) }));
+        }
+        if self.pending[index].pause.is_some() {
+            return Ok(None);
+        }
+        let mut pending = self.retire(index);
+        if pending.stale {
+            return Ok(Some(Event { id, result: Err(Error::Stale) }));
+        }
+        if let Some(registry) = &self.extensions {
+            let frame = json::decode(&pending.frame).map_err(|_| Error::Malformed)?;
+            let method = frame.text("method").ok_or(Error::Malformed)?;
+            if registry.known(method) {
+                return Ok(Some(Event { id, result: registry.reply(method, &value) }));
+            }
+        }
+        let mut result = interpret(&pending.frame, &pending.output, &value);
+        if !pending.superseded && matches!(pending.query, Some(Query::Discover)) {
+            if let Some(registry) = &mut self.extensions {
+                registry.peer.clear();
+                if matches!(result, Ok(Reply::Discovered | Reply::Capabilities(_))) {
+                    if let Some(caps) = value.get("result").and_then(|v| v.get("capabilities")) {
+                        registry.discovered(caps);
+                    }
+                }
+            }
+        }
+        if pending.superseded {
+            // Parallel, ordinary single-page requests still resolve by ID.
+            // Never install their data over a newer refresh or mix two walks.
+            if pending.save || matches!(result, Ok(Reply::Page(_, _))) {
+                result = Err(Error::Stale);
+            }
+            return Ok(Some(Event { id, result }));
+        }
+        if matches!(result, Ok(Reply::Ended)) && !pending.listener.as_ref().is_some_and(|l| l.accepted.is_some()) {
+            result = Err(Error::Malformed);
+        }
+        if matches!(result, Ok(Reply::Input(_))) {
+            pending.bytes += frame.len();
+            // The original wire attempt is complete. Preserve the operation's
+            // absolute deadline even for a state-only retry without capabilities.
+            pending.deadline = rounds::deadline(pending.started, pending.deadline);
+            if !rounds::budget(pending.round, pending.bytes) {
+                result = Err(Error::Unsupported);
+            } else {
+                let body = value.get("result").ok_or(Error::Malformed)?;
+                match Pause::parse(body, &self.origins) {
+                    Err(err) => result = Err(err),
+                    Ok(pause) => {
+                        result = Ok(Reply::Input(pause.questions.clone()));
+                        pending.pause = Some(pause);
+                        self.pending.push(pending);
+                        return Ok(Some(Event { id, result }));
+                    }
+                }
+            }
+        }
+        if pending.round > 0 {
+            return Ok(Some(Event { id, result }));
+        }
+        if let Some(key) = &pending.query {
+            if result.is_ok() {
+                let at = received.saturating_duration_since(self.start).as_millis() as u64;
+                let checked = value.get("result").ok_or(Error::Malformed)?;
+                if let Err(err) = self.cache.accept(key, checked, at, pending.save, &pending.frame, frame) {
+                    result = Err(err);
+                }
+            }
+            if result.is_err() {
+                self.cache.forget(key);
+            }
+        }
+        Ok(Some(Event { id, result }))
+    }
+
+    /// Process one incoming JSON message on a custom transport.
+    ///
+    /// # Arguments
+    /// One bounded frame without transport delimiters.
+    ///
+    /// # Returns
+    /// An event, or None for ignored updates or unrelated IDs.
+    ///
+    /// # Errors
+    /// An outer error closes the session. An event error applies only to its ID.
+    ///
+    /// # MCP
+    /// Checks the response against the retained request and output contract.
+    ///
+    /// # Verification
+    /// Tests reverse replies and inject duplicate and string IDs.
+    ///
+    /// # Example
+    /// let event = client.receive(OK).unwrap().unwrap();
+    pub fn receive(&mut self, frame: &str) -> Result<Option<Event>, Error> {
+        if self.closed || self.pipes.is_some() {
+            return Err(Error::Closed);
+        }
+        let result = self.handle(frame, Instant::now());
+        if result.is_err() {
+            self.closed = true;
+        }
+        result
+    }
+
+    /// Wait for a stdio event, observing the nearest pending deadline.
+    ///
+    /// # Arguments
+    /// A connected stdio driver.
+    ///
+    /// # Returns
+    /// A progress or terminal event, or None when idle.
+    ///
+    /// # Errors
+    /// On an outer error close and exit. Inspect event.result separately for request errors.
+    ///
+    /// # MCP
+    /// Late replies cannot revive retired IDs.
+    ///
+    /// # Verification
+    /// The supervised tutorial verifies progress, timeout and peer failure.
+    ///
+    /// # Example
+    /// let event = client.next_event().unwrap().unwrap();
+    pub fn next_event(&mut self) -> Result<Option<Event>, Error> {
+        if self.closed || self.pipes.is_none() {
+            return Err(Error::Closed);
+        }
+        loop {
+            if let Some(event) = self.expire()? {
+                return Ok(Some(event));
+            }
+            let Some(end) = self.pending.iter().map(|p| p.deadline).min() else {
+                return Ok(None);
+            };
+            let wait = end.saturating_sub(self.now());
+            let read = self.pipes.as_ref().unwrap().read(wait);
+            let event = match read {
+                Ok(Some((at, frame))) => self.handle(&frame, at),
+                Ok(None) => continue,
+                Err(err) => Err(err),
+            };
+            if event.is_err() {
+                self.closed = true;
+            }
+            if !matches!(event, Ok(None)) {
+                return event;
+            }
+        }
+    }
+
+    /// Retire pending work and release this connection permanently.
+    ///
+    /// # Arguments
+    /// Call even after an outer error. For custom transports flush explicit cancellations first.
+    ///
+    /// # Returns
+    /// IDs outstanding at shutdown. Reconcile before retrying.
+    ///
+    /// # Errors
+    /// Best effort. Stdio writer drain waits at most 500 ms. Exit the process after close.
+    ///
+    /// # MCP
+    /// Closing does not establish that remote effects stopped.
+    ///
+    /// # Verification
+    /// Tests cover repeated close and EOF with outstanding work.
+    ///
+    /// # Example
+    /// assert!(client.close().is_empty());
+    pub fn close(&mut self) -> Vec<u64> {
+        let ids: Vec<u64> = self.pending.iter().map(|p| p.id).collect();
+        for id in &ids {
+            let _ = self.cancel(*id);
+        }
+        for p in &self.pending {
+            p.active.store(false, Ordering::SeqCst);
+        }
+        self.invalidate();
+        self.pending.clear();
+        self.outgoing.clear();
+        self.closed = true;
+        if let Some(pipes) = self.pipes.take() {
+            pipes.close();
+        }
+        ids
+    }
+}

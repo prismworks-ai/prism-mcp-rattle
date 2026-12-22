@@ -1,0 +1,600 @@
+//! Both roles use the same codecs. Check locally constructed values by decoding
+//! the encoded representation before publication or dispatch.
+#![dialect(Rust)]
+
+use crate::catalog::{Record, Scalar};
+use crate::json::{self, Value};
+use crate::primitives::*;
+use crate::wire::Method;
+use crate::{schema, template};
+
+const BAD: &str = "primitive shape";
+const LIMIT: &str = "primitive limit";
+type Check<T> = Result<T, &'static str>;
+
+fn field(key: &str, value: &str) -> (String, Scalar) {
+    (key.to_string(), Scalar::Text(value.to_string()))
+}
+
+fn string<'a>(v: &'a Value<'_>, k: &str) -> Check<&'a str> {
+    v.text(k).ok_or(BAD)
+}
+
+fn name(v: &Value<'_>) -> Check<String> {
+    let s = string(v, "name")?;
+    if s.is_empty() || s.len() > 128 || s.chars().any(|c| c.is_control()) {
+        return Err(BAD);
+    }
+    Ok(s.to_string())
+}
+
+fn array<'a, 'b>(v: &'a Value<'b>, k: &str, max: usize) -> Check<&'a [Value<'b>]> {
+    let Some(Value::Array(a)) = v.get(k) else {
+        return Err(BAD);
+    };
+    if a.len() > max {
+        return Err(LIMIT);
+    }
+    Ok(a)
+}
+
+fn number(v: &Value<'_>, k: &str) -> Check<Option<u64>> {
+    match v.get(k) {
+        None => Ok(None),
+        Some(Value::Number(raw)) => {
+            let n = raw.parse::<u64>().map_err(|_| BAD)?;
+            if n > 9007199254740991 {
+                return Err(LIMIT);
+            }
+            Ok(Some(n))
+        }
+        _ => Err(BAD),
+    }
+}
+
+fn flag(v: &Value<'_>, k: &str) -> Check<Option<bool>> {
+    match v.get(k) {
+        None => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        _ => Err(BAD),
+    }
+}
+
+fn args(v: Option<&Value<'_>>) -> Check<Arguments> {
+    let Some(v) = v else {
+        return Ok(Vec::new());
+    };
+    let Value::Object(fields) = v else {
+        return Err(BAD);
+    };
+    if fields.len() > 32 {
+        return Err(LIMIT);
+    }
+    let mut out = Vec::new();
+    for (k, v) in fields {
+        let Value::Text(value) = v else {
+            return Err(BAD);
+        };
+        if k.is_empty() || k.len() > 128 || k.chars().any(|c| c.is_control()) || value.len() > 4096 {
+            return Err(LIMIT);
+        }
+        out.push((k.clone(), value.clone()));
+    }
+    Ok(out)
+}
+
+fn map(args: &Arguments) -> Check<Scalar> {
+    if args.len() > 32 {
+        return Err(LIMIT);
+    }
+    Ok(Scalar::Object(args.iter().map(|(k, v)| field(k, v)).collect()))
+}
+
+pub(super) fn operation(method: &Method, params: &Value<'_>) -> Check<Operation> {
+    if !params.optional_text("cursor")
+        || (params.get("cursor").is_some()
+            && !matches!(method, Method::ListResources | Method::ListResourceTemplates | Method::ListPrompts))
+    {
+        return Err(BAD);
+    }
+    match method {
+        Method::ListResources => Ok(Operation::Resources),
+        Method::ListResourceTemplates => Ok(Operation::Templates),
+        Method::ListPrompts => Ok(Operation::Prompts),
+        Method::ReadResource => {
+            let uri = string(params, "uri")?;
+            if !template::uri(uri) {
+                return Err(BAD);
+            }
+            Ok(Operation::Read(uri.to_string()))
+        }
+        Method::GetPrompt => Ok(Operation::Get(name(params)?, args(params.get("arguments"))?)),
+        Method::Complete => {
+            let target = params.get("ref").ok_or(BAD)?;
+            let reference = match string(target, "type")? {
+                "ref/prompt" => Reference::Prompt(name(target)?),
+                "ref/resource" => {
+                    let uri = string(target, "uri")?;
+                    template::variables(uri, false)?;
+                    Reference::Resource(uri.to_string())
+                }
+                _ => return Err(BAD),
+            };
+            let argument = params.get("argument").ok_or(BAD)?;
+            let value = string(argument, "value")?;
+            if value.len() > 4096 || !params.optional_object("context") {
+                return Err(BAD);
+            }
+            let context = args(params.get("context").and_then(|v| v.get("arguments")))?;
+            Ok(Operation::Complete(reference, name(argument)?, value.to_string(), context))
+        }
+        _ => Err(BAD),
+    }
+}
+
+pub(super) fn request(op: &Operation) -> Check<(&'static str, String)> {
+    let (method, params) = match op {
+        Operation::Resources => ("resources/list", vec![]),
+        Operation::Templates => ("resources/templates/list", vec![]),
+        Operation::Prompts => ("prompts/list", vec![]),
+        Operation::Read(uri) => ("resources/read", vec![field("uri", uri)]),
+        Operation::Get(name, args) => {
+            ("prompts/get", vec![field("name", name), ("arguments".to_string(), map(args)?)])
+        }
+        Operation::Complete(reference, name, value, context) => {
+            let target = match reference {
+                Reference::Prompt(id) => vec![field("type", "ref/prompt"), field("name", id)],
+                Reference::Resource(id) => vec![field("type", "ref/resource"), field("uri", id)],
+            };
+            (
+                "completion/complete",
+                vec![
+                    ("ref".to_string(), Scalar::Object(target)),
+                    ("argument".to_string(), Scalar::Object(vec![field("name", name), field("value", value)])),
+                    ("context".to_string(), Scalar::Object(vec![("arguments".to_string(), map(context)?)])),
+                ],
+            )
+        }
+    };
+    let raw = schema::encode(&params)?;
+    let value = json::decode(&raw).map_err(|_| BAD)?;
+    let descriptor = crate::wire::describe(method).ok_or(BAD)?;
+    operation(&descriptor.method, &value)?;
+    Ok((method, if params.is_empty() { String::new() } else { format!(",{}", &raw[1..raw.len() - 1]) }))
+}
+
+fn mime(s: &str) -> bool {
+    let Some((kind, subtype)) = s.split_once('/') else {
+        return false;
+    };
+    !kind.is_empty()
+        && !subtype.is_empty()
+        && s.len() <= 255
+        && s.bytes().all(|c| c.is_ascii_alphanumeric() || b"!#$&^_.+-/".contains(&c))
+        && !subtype.contains('/')
+}
+
+fn base64(s: &str) -> bool {
+    if s.len() > 524288 || s.len() % 4 != 0 {
+        return false;
+    }
+    let raw = s.trim_end_matches('=');
+    let pad = s.len() - raw.len();
+    let mut tail = 0;
+    for b in raw.bytes() {
+        tail = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return false,
+        };
+    }
+    match pad {
+        0 => true,
+        1 => tail % 4 == 0,
+        2 => tail % 16 == 0,
+        _ => false,
+    }
+}
+
+fn annotations(v: &Value<'_>) -> Check<()> {
+    if !matches!(v, Value::Object(_)) || !v.optional_text("lastModified") {
+        return Err(BAD);
+    }
+    if let Some(priority) = v.get("priority") {
+        let Value::Number(raw) = priority else {
+            return Err(BAD);
+        };
+        let n = crate::decimal::Decimal::parse(raw).ok_or(BAD)?;
+        if n.less(&crate::decimal::Decimal::parse("0").unwrap())
+            || crate::decimal::Decimal::parse("1").unwrap().less(&n)
+        {
+            return Err(BAD);
+        }
+    }
+    if v.get("audience").is_some() {
+        for role in array(v, "audience", 64)? {
+            if !matches!(role,Value::Text(s) if s=="user"||s=="assistant") {
+                return Err(BAD);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn attrs(v: &Value<'_>, fields: &[&str], allowed: &[&str]) -> Check<Record> {
+    let Value::Object(entries) = v else {
+        return Err(BAD);
+    };
+    let mut attributes = Vec::new();
+    for (k, item) in entries {
+        if fields.contains(&k.as_str()) {
+            continue;
+        }
+        if !allowed.contains(&k.as_str()) {
+            return Err(BAD);
+        }
+        match k.as_str() {
+            "title" | "description" => {
+                string(v, k)?;
+            }
+            "mimeType" => {
+                if !mime(string(v, k)?) {
+                    return Err(BAD);
+                }
+            }
+            "_meta" => {
+                if !matches!(item, Value::Object(_)) {
+                    return Err(BAD);
+                }
+            }
+            "annotations" => annotations(item)?,
+            "size" => {
+                number(v, k)?;
+            }
+            "icons" => {
+                for icon in array(v, k, 16)? {
+                    if !template::uri(string(icon, "src")?)
+                        || !icon.optional_text("mimeType")
+                        || !icon.optional_text("theme")
+                        || !matches!(icon.text("theme"), None | Some("light" | "dark"))
+                    {
+                        return Err(BAD);
+                    }
+                    if icon.get("sizes").is_some()
+                        && !array(icon, "sizes", 32)?.iter().all(|s| matches!(s, Value::Text(_)))
+                    {
+                        return Err(BAD);
+                    }
+                }
+            }
+            _ => return Err(BAD),
+        }
+        attributes.push((k.clone(), schema::typed(item)));
+    }
+    Ok(attributes)
+}
+
+fn resource(v: &Value<'_>, is_template: bool, link: bool) -> Check<Resource> {
+    let k = if is_template { "uriTemplate" } else { "uri" };
+    let uri = string(v, k)?;
+    if is_template {
+        template::variables(uri, false)?;
+    } else if !template::uri(uri) {
+        return Err(BAD);
+    }
+    if (!link && v.get("type").is_some()) || (is_template && v.get("size").is_some()) {
+        return Err(BAD);
+    }
+    let attributes = attrs(
+        v,
+        &[k, "name", "type"],
+        &["title", "description", "mimeType", "icons", "annotations", "size", "_meta"],
+    )?;
+    Ok(Resource { uri: uri.to_string(), name: name(v)?, attributes })
+}
+
+fn prompt(v: &Value<'_>) -> Check<Prompt> {
+    let mut arguments: Vec<Argument> = Vec::new();
+    if v.get("arguments").is_some() {
+        for arg in array(v, "arguments", 32)? {
+            let n = name(arg)?;
+            if arguments.iter().any(|a| a.name == n) {
+                return Err(BAD);
+            }
+            arguments.push(Argument {
+                name: n,
+                required: flag(arg, "required")?.unwrap_or(false),
+                attributes: attrs(arg, &["name", "required"], &["description", "title"])?,
+            });
+        }
+    }
+    Ok(Prompt {
+        name: name(v)?,
+        arguments,
+        attributes: attrs(v, &["name", "arguments"], &["title", "description", "icons", "_meta"])?,
+    })
+}
+
+fn contents(v: &Value<'_>) -> Check<Contents> {
+    let uri = string(v, "uri")?;
+    if !template::uri(uri) {
+        return Err(BAD);
+    }
+    let body = match (v.get("text"), v.get("blob")) {
+        (Some(Value::Text(s)), None) if s.len() <= 524288 => Body::Text(s.clone()),
+        (None, Some(Value::Text(s))) if base64(s) => Body::Blob(s.clone()),
+        _ => return Err(BAD),
+    };
+    Ok(Contents {
+        uri: uri.to_string(),
+        body,
+        attributes: attrs(v, &["text", "blob", "uri"], &["mimeType", "_meta"])?,
+    })
+}
+
+fn block(v: &Value<'_>) -> Check<Block> {
+    let tag = string(v, "type")?;
+    let (content, fields): (_, &[&str]) = match tag {
+        "text" => {
+            let text = string(v, "text")?;
+            if text.len() > 524288 {
+                return Err(LIMIT);
+            }
+            (Content::Text(text.to_string()), &["type", "text"])
+        }
+        "image" | "audio" => {
+            let data = string(v, "data")?;
+            let ty = string(v, "mimeType")?;
+            if !base64(data) || !mime(ty) || !ty.split('/').next().unwrap().eq_ignore_ascii_case(tag) {
+                return Err(BAD);
+            }
+            let media = if tag == "image" {
+                Content::Image(ty.to_string(), data.to_string())
+            } else {
+                Content::Audio(ty.to_string(), data.to_string())
+            };
+            (media, &["type", "data", "mimeType"])
+        }
+        "resource_link" => {
+            return Ok(Block { content: Content::Link(resource(v, false, true)?), attributes: Vec::new() })
+        }
+        "resource" => (Content::Embedded(contents(v.get("resource").ok_or(BAD)?)?), &["type", "resource"]),
+        _ => return Err(BAD),
+    };
+    Ok(Block { content, attributes: attrs(v, fields, &["annotations", "_meta"])? })
+}
+
+pub(super) fn blocks(v: &Value<'_>) -> Check<Vec<Block>> {
+    array(v, "content", 64)?.iter().map(block).collect()
+}
+
+pub(super) fn answer(op: &Operation, v: &Value<'_>) -> Check<Answer> {
+    if !v.optional_text("nextCursor")
+        || (v.get("nextCursor").is_some()
+            && !matches!(op, Operation::Resources | Operation::Templates | Operation::Prompts))
+    {
+        return Err(BAD);
+    }
+    match op {
+        Operation::Resources | Operation::Templates => {
+            let templates = matches!(op, Operation::Templates);
+            let mut list: Vec<Resource> = Vec::new();
+            for entry in array(v, if templates { "resourceTemplates" } else { "resources" }, 64)? {
+                let item = resource(entry, templates, false)?;
+                if list.iter().any(|previous| previous.uri == item.uri) {
+                    return Err(BAD);
+                }
+                list.push(item);
+            }
+            Ok(if templates { Answer::Templates(list) } else { Answer::Resources(list) })
+        }
+        Operation::Prompts => {
+            let mut list: Vec<Prompt> = Vec::new();
+            for entry in array(v, "prompts", 64)? {
+                let item = prompt(entry)?;
+                if list.iter().any(|previous| previous.name == item.name) {
+                    return Err(BAD);
+                }
+                list.push(item);
+            }
+            Ok(Answer::Prompts(list))
+        }
+        Operation::Read(uri) => {
+            let mut items = Vec::new();
+            for entry in array(v, "contents", 64)? {
+                let item = contents(entry)?;
+                if &item.uri != uri {
+                    return Err(BAD);
+                }
+                items.push(item);
+            }
+            if items.is_empty() {
+                return Err(BAD);
+            }
+            Ok(Answer::Read(items))
+        }
+        Operation::Get(_, _) => {
+            if !v.optional_text("description") {
+                return Err(BAD);
+            }
+            let mut messages = Vec::new();
+            for entry in array(v, "messages", 64)? {
+                let role = match entry.text("role") {
+                    Some("user") => Role::User,
+                    Some("assistant") => Role::Assistant,
+                    _ => return Err(BAD),
+                };
+                messages.push(Message { role, content: block(entry.get("content").ok_or(BAD)?)? });
+            }
+            Ok(Answer::Prompt(v.text("description").map(|s| s.to_string()), messages))
+        }
+        Operation::Complete(_, _, _, _) => {
+            let data = v.get("completion").ok_or(BAD)?;
+            let mut values = Vec::new();
+            for item in array(data, "values", 100)? {
+                let Value::Text(s) = item else {
+                    return Err(BAD);
+                };
+                if s.len() > 4096 {
+                    return Err(LIMIT);
+                }
+                values.push(s.clone());
+            }
+            let total = number(data, "total")?;
+            let more = flag(data, "hasMore")?;
+            if let Some(n) = total {
+                if n < values.len() as u64 || more.is_some_and(|b| b != (n > values.len() as u64)) {
+                    return Err(BAD);
+                }
+            }
+            Ok(Answer::Completion(values, total, more))
+        }
+    }
+}
+
+fn record(fields: Record, attributes: &Record) -> Check<Scalar> {
+    // Bound recursive host values and reject duplicates before cloning metadata.
+    let encoded = schema::encode(attributes)?;
+    json::decode(&encoded).map_err(|_| BAD)?;
+    let mut entries = fields;
+    entries.extend(attributes.iter().cloned());
+    Ok(Scalar::Object(entries))
+}
+
+fn resource_value(item: &Resource, key: &str, link: bool) -> Check<Scalar> {
+    let mut fields = vec![field(key, &item.uri), field("name", &item.name)];
+    if link {
+        fields.push(field("type", "resource_link"));
+    }
+    record(fields, &item.attributes)
+}
+
+fn contents_value(item: &Contents) -> Check<Scalar> {
+    let data = match &item.body {
+        Body::Text(s) => field("text", s),
+        Body::Blob(s) => field("blob", s),
+    };
+    record(vec![field("uri", &item.uri), data], &item.attributes)
+}
+
+fn block_value(item: &Block) -> Check<Scalar> {
+    let fields = match &item.content {
+        Content::Text(s) => vec![field("type", "text"), field("text", s)],
+        Content::Image(ty, data) => vec![field("type", "image"), field("mimeType", ty), field("data", data)],
+        Content::Audio(ty, data) => vec![field("type", "audio"), field("mimeType", ty), field("data", data)],
+        Content::Link(link) => {
+            if !item.attributes.is_empty() {
+                return Err(BAD);
+            }
+            return resource_value(link, "uri", true);
+        }
+        Content::Embedded(body) => {
+            vec![field("type", "resource"), ("resource".to_string(), contents_value(body)?)]
+        }
+    };
+    record(fields, &item.attributes)
+}
+
+fn encode_array<T>(items: &[T], make: impl Fn(&T) -> Check<Scalar>) -> Check<Scalar> {
+    if items.len() > 64 {
+        return Err(LIMIT);
+    }
+    let mut out = Vec::new();
+    let mut bytes = 0;
+    for item in items {
+        let value = make(item)?;
+        let Scalar::Object(fields) = &value else {
+            return Err(BAD);
+        };
+        bytes += schema::encode(fields)?.len();
+        if bytes > crate::MAX_MESSAGE_BYTES {
+            return Err(LIMIT);
+        }
+        out.push(value);
+    }
+    Ok(Scalar::Array(out))
+}
+
+fn prompt_value(item: &Prompt) -> Check<Scalar> {
+    let args = encode_array(&item.arguments, |arg| {
+        record(
+            vec![field("name", &arg.name), ("required".to_string(), Scalar::Boolean(arg.required))],
+            &arg.attributes,
+        )
+    })?;
+    record(vec![field("name", &item.name), ("arguments".to_string(), args)], &item.attributes)
+}
+
+pub(super) fn encode_blocks(items: &[Block]) -> Check<String> {
+    let raw = schema::encode(&vec![("content".to_string(), encode_array(items, block_value)?)])?;
+    blocks(&json::decode(&raw).map_err(|_| BAD)?)?;
+    Ok(raw[1..raw.len() - 1].to_string())
+}
+
+pub(super) fn encode(op: &Operation, result: &Answer) -> Check<String> {
+    let mut fields = Vec::new();
+    let (key, data) = match result {
+        Answer::Resources(list) => ("resources", encode_array(list, |item| resource_value(item, "uri", false))?),
+        Answer::Templates(list) => {
+            ("resourceTemplates", encode_array(list, |item| resource_value(item, "uriTemplate", false))?)
+        }
+        Answer::Prompts(list) => ("prompts", encode_array(list, prompt_value)?),
+        Answer::Read(list) => ("contents", encode_array(list, contents_value)?),
+        Answer::Prompt(description, list) => {
+            if let Some(text) = description {
+                fields.push(field("description", text));
+            }
+            (
+                "messages",
+                encode_array(list, |msg| {
+                    let role = match msg.role {
+                        Role::User => "user",
+                        Role::Assistant => "assistant",
+                    };
+                    Ok(Scalar::Object(vec![
+                        field("role", role),
+                        ("content".to_string(), block_value(&msg.content)?),
+                    ]))
+                })?,
+            )
+        }
+        Answer::Completion(values, total, more) => {
+            if values.len() > 100 || values.iter().any(|s| s.len() > 4096) {
+                return Err(LIMIT);
+            }
+            let mut completion =
+                vec![("values".to_string(), Scalar::Array(values.iter().cloned().map(Scalar::Text).collect()))];
+            if let Some(n) = total {
+                completion.push(("total".to_string(), Scalar::Number(n.to_string())));
+            }
+            if let Some(b) = more {
+                completion.push(("hasMore".to_string(), Scalar::Boolean(*b)));
+            }
+            ("completion", Scalar::Object(completion))
+        }
+    };
+    fields.push((key.to_string(), data));
+    let raw = schema::encode(&fields)?;
+    answer(op, &json::decode(&raw).map_err(|_| BAD)?)?;
+    Ok(raw[1..raw.len() - 1].to_string())
+}
+
+pub(super) fn validate_definitions(
+    resources: &[Resource],
+    templates: &[Resource],
+    prompts: &[Prompt],
+) -> Check<()> {
+    if resources.len() > 64 || templates.len() > 64 || prompts.len() > 64 {
+        return Err(LIMIT);
+    }
+    for template in templates {
+        template::variables(&template.uri, true)?;
+    }
+    encode(&Operation::Resources, &Answer::Resources(resources.to_vec()))?;
+    encode(&Operation::Templates, &Answer::Templates(templates.to_vec()))?;
+    encode(&Operation::Prompts, &Answer::Prompts(prompts.to_vec()))?;
+    Ok(())
+}

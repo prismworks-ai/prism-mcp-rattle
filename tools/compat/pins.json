@@ -1,0 +1,23 @@
+{
+  "tasks": {
+    "revision": "2026-07-28",
+    "id": "io.modelcontextprotocol/tasks",
+    "url": "https://raw.githubusercontent.com/modelcontextprotocol/ext-tasks/09781e83a0ff0367b7df591ceb21ad9562d0e229/specification/2026-07-28/tasks.md",
+    "sha256": "6e1814a57d2adc9082f40c5b61a76f07c27de85c98ee30dd1ea9cf3f0bc885e2"
+  },
+  "legacy": {
+    "revision": "2025-11-25",
+    "url": "https://raw.githubusercontent.com/modelcontextprotocol/modelcontextprotocol/38c84e9f93ad191d9eb26d92b945d17bd0efcaf3/schema/2025-11-25/schema.json",
+    "sha256": "1ffe4c5577974012f5fa02af14ea88df4b7146679df1abaaad497c8d9230ca8a"
+  },
+  "deprecated": {
+    "revision": "2026-07-28",
+    "pin": "docs/schema/pin.json"
+  },
+  "labels": {
+    "id": "org.example/labels",
+    "revision": "1",
+    "protocol": "2026-07-28"
+  },
+  "typescript": "2.6.0"
+}

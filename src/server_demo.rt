@@ -1,0 +1,185 @@
+//! Stock server and direct driver tests. Test instrumentation never writes to stdout.
+#![dialect(Rust)]
+
+use crate::catalog::{self, Candidate, Context, Record, Scalar, Tool};
+use crate::catalog_demo::{lookup, grant_until};
+use crate::server::{Driver, Server, View};
+
+fn visible(ctx: &Context, name: &str) -> Option<View> {
+    if ctx.tenant != 5 || ctx.subject != 42 { return None; }
+    let description = match name {
+        "stock.lookup" => "Look up available units for a stock keeping unit.",
+        "stock.reserved" => "Look up reserved units for a stock keeping unit.",
+        _ => return None,
+    };
+    Some(View {
+        description,
+        correction: "sku must be a string of 1 to 32 characters.",
+    })
+}
+
+fn settings(hidden: bool) -> Server {
+    Server {
+        name: "stock-demo", version: "0.1.0", timeout_ms: 30_000,
+        tenant: 5, subject: if hidden { 99 } else { 42 }, visible,
+    }
+}
+
+fn counted(context: &Context, input: &Record) -> Result<Record, ()> {
+    eprintln!("stock-handler-entry");
+    (lookup().handler)(context, input)
+}
+
+fn waiting(context: &Context, _: &Record) -> Result<Record, ()> {
+    eprintln!("stock-handler-entry");
+    while !context.cancelled() {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    eprintln!("stock-handler-stopped");
+    Err(())
+}
+
+// The peer profile deliberately shares the two schema texts. Only the intended
+// key, action, host grant and handler can distinguish these two destinations.
+pub(super) fn reserved() -> Tool<'static> {
+    let stock = lookup();
+    Tool {
+        key: 8, name: "stock.reserved", policy: "reservations.read",
+        input: stock.input, output: stock.output, handler: reserved_units,
+    }
+}
+
+fn observed_lookup(context: &Context, input: &Record) -> Result<Record, ()> {
+    eprintln!("entry {} stock.lookup", context.attempt);
+    (lookup().handler)(context, input)
+}
+
+fn reserved_units(context: &Context, input: &Record) -> Result<Record, ()> {
+    eprintln!("entry {} stock.reserved", context.attempt);
+    if context.cancelled() { return Err(()); }
+    let [(name, Scalar::Text(sku))] = input.as_slice() else { return Err(()); };
+    if name != "sku" { return Err(()); }
+    let units = match sku.as_str() {
+        "A17" => 2,
+        "B42" => 1,
+        _ => return Err(()),
+    };
+    Ok(vec![("units".to_string(), Scalar::Integer(units))])
+}
+
+// Only stock.lookup uses V1. The second grant has separate executable checks.
+fn authorize(call: &Candidate<'_>) -> Option<u64> {
+    if call.name == "stock.lookup" { return grant_until(call, call.context.deadline); }
+    if call.epoch != 1 || call.name != "stock.reserved" || call.key != 8
+        || call.policy != "reservations.read" || call.context.tenant != 5 || call.context.subject != 42 {
+        return None;
+    }
+    let [(name, Scalar::Text(sku))] = call.input.as_slice() else { return None; };
+    if name == "sku" && matches!(sku.as_str(), "A17" | "B42") {
+        Some(call.context.deadline)
+    } else {
+        None
+    }
+}
+
+pub(super) fn run(mode: &str) {
+    let mut config = settings(mode == "--stdio-hidden");
+    let mut tool = lookup();
+    if mode == "--stdio-wait" {
+        tool.handler = waiting;
+        config.timeout_ms = 1000;
+    } else if mode == "--stdio-peer" {
+        tool.handler = observed_lookup;
+    } else if mode != "--stdio" {
+        tool.handler = counted;
+    }
+    let tools = if mode == "--stdio-peer" { vec![reserved(), tool] } else { vec![tool] };
+    let catalog = catalog::freeze(1, tools, authorize).unwrap();
+    let service = crate::primitive_demo::peer_service();
+    let driver = if mode == "--stdio-peer" {
+        Driver::with_service(Some(&catalog), config, &service).unwrap().with_paging(1, 60000, 0).unwrap()
+    } else { Driver::new(&catalog, config).unwrap() };
+    if driver.serve_stdio().is_err() { std::process::exit(1); }
+}
+
+const CALL: &str = r#"{"jsonrpc":"2.0","id":"3","method":"tools/call","params":{"name":"stock.lookup","arguments":{"sku":"A17"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#;
+
+fn broken(ctx: &Context, _: &Record) -> Result<Record, ()> {
+    if ctx.attempt == 1 { return Err(()); }
+    Ok(vec![("private".to_string(), crate::catalog::Scalar::Integer(12345))])
+}
+
+fn failures() {
+    let mut tool = lookup();
+    tool.handler = broken;
+    let catalog = catalog::freeze(1, vec![tool], authorize).unwrap();
+    let mut driver = Driver::new(&catalog, settings(false)).unwrap();
+    driver.receive(CALL).unwrap();
+    let business = driver.step().unwrap().unwrap();
+    assert!(business.contains(r#""isError":true"#));
+    driver.receive(CALL).unwrap();
+    let internal = driver.step().unwrap().unwrap();
+    assert!(internal.contains("-32603"));
+    assert!(!internal.contains("private") && !internal.contains("12345"));
+    assert!(driver.idle());
+}
+
+fn memory_checks() {
+    use crate::testing::{self, Expect};
+    let catalog = catalog::freeze(1, vec![lookup()], authorize).unwrap();
+    let mut driver = Driver::new(&catalog, settings(false)).unwrap();
+    testing::call(&mut driver, "stock.lookup", r#"{"sku":"A17"}"#, Expect::Output(r#"{"units":7}"#));
+    testing::call(&mut driver, "stock.lookup", r#"{"sku":17}"#, Expect::ToolError);
+    testing::call(&mut driver, "stock.lookup", r#"{"sku":"B42"}"#, Expect::Protocol(-32602));
+    driver.shutdown();
+}
+
+pub(super) fn check() {
+    memory_checks();
+    failures();
+    let mut tool = lookup();
+    tool.handler = counted;
+    let catalog = catalog::freeze(1, vec![tool], authorize).unwrap();
+    let mut driver = Driver::new(&catalog, settings(false)).unwrap();
+    assert!(driver.receive(CALL).unwrap().is_none());
+    let reply = driver.step().unwrap().unwrap();
+    assert!(reply.contains(r#""structuredContent":{"units":7}"#));
+    assert!(driver.step().unwrap().is_none());
+    let cancel = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"3"}}"#;
+    let progress = CALL.replace(r#""_meta":{"#, r#""_meta":{"progressToken":5,"#);
+    assert!(driver.receive(&progress).unwrap().unwrap().contains("notifications/progress"));
+    assert!(driver.receive(CALL).unwrap().unwrap().contains("-32600"));
+    let duplicate = progress.replace(r#""id":"3""#, r#""id":3"#);
+    assert!(driver.receive(&duplicate).unwrap().unwrap().contains("-32602"));
+    assert!(driver.receive(&cancel.replace(r#""3""#, "3")).unwrap().is_none());
+    assert!(driver.receive(&cancel.replace("2.0", "1.0")).unwrap().is_none());
+    assert!(!driver.idle());
+    assert!(driver.receive(cancel).unwrap().is_none());
+    assert!(driver.step().unwrap().is_none());
+    assert!(driver.receive(&duplicate).unwrap().unwrap().contains("notifications/progress"));
+    let permit = driver.take().unwrap();
+    driver.receive(&cancel.replace(r#""3""#, "3")).unwrap();
+    let result = permit.invoke(0);
+    assert!(matches!(result, Err(catalog::Error::Stale)));
+    assert!(driver.finish(result).unwrap().is_none());
+    for n in 0..8 {
+        let call = CALL.replace(r#""3""#, &n.to_string());
+        assert!(driver.receive(&call).unwrap().is_none());
+    }
+    assert!(driver.receive(CALL).unwrap().unwrap().contains("Server busy"));
+    driver.shutdown();
+    assert!(driver.receive(CALL).is_err());
+    assert!(driver.step().is_err());
+    driver.shutdown();
+    let mut hidden = Driver::new(&catalog, settings(true)).unwrap();
+    assert!(hidden.receive(&CALL.replace(r#""A17""#, "17")).unwrap().unwrap().contains("Unknown tool."));
+    assert!(hidden.idle());
+    let mut config = settings(false);
+    config.timeout_ms = 1;
+    let mut slow = Driver::new(&catalog, config).unwrap();
+    let immediate = slow.receive(CALL).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    let expired = immediate.or_else(|| slow.step().unwrap()).unwrap();
+    assert!(expired.contains("expired"));
+    assert!(slow.idle());
+}

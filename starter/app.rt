@@ -1,0 +1,9 @@
+//! Edit this local stock handler. The generated adapter has already checked the SKU.
+#![dialect(Rust)]
+
+use crate::catalog::Context;
+
+pub(super) fn inventory(context: &Context, sku: &str, available: i64) -> Result<i64, ()> {
+    if context.cancelled() || sku.is_empty() { return Err(()); }
+    Ok(available)
+}

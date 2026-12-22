@@ -1,0 +1,30 @@
+name: Feature request
+description: Propose an SDK or developer experience improvement.
+labels: ["enhancement", "needs triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This report will be public. Use synthetic data and remove credentials, personal information and local paths.
+        For suspected vulnerabilities, [report privately](https://github.com/prismworks-ai/prism-mcp-rattle/security/advisories/new).
+  - type: textarea
+    id: need
+    attributes:
+      label: "What are you trying to build?"
+      description: "Describe the use case and the current limitation."
+    validations:
+      required: true
+  - type: textarea
+    id: design
+    attributes:
+      label: "What should change?"
+      description: "A small usage example or expected behavior is helpful."
+    validations:
+      required: true
+  - type: textarea
+    id: tradeoffs
+    attributes:
+      label: "Compatibility and alternatives"
+      description: "What else did you try? Include limits, permission checks or migration needs."
+    validations:
+      required: false

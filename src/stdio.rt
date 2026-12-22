@@ -1,0 +1,187 @@
+//! One reader, one handler worker and a single writer that owns the driver.
+#![dialect(Rust)]
+
+use crate::catalog::Error;
+use crate::server::{Delivery, Driver, Work};
+use std::io::{Read, Write};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::time::{Duration, Instant};
+
+enum Event {
+    Frame(String),
+    End,
+    Failed,
+    Done(Result<Delivery, Error>),
+    Written,
+}
+
+pub(super) fn read_lines(mut accept: impl FnMut(String) -> Result<(), ()>) -> Result<(), ()> {
+    let mut lines = crate::framing::Lines::new();
+    let mut input = std::io::stdin().lock();
+    let mut bytes = [0u8; 4096];
+    loop {
+        let n = input.read(&mut bytes).map_err(|_| ())?;
+        if n == 0 {
+            return lines.finish().map_err(|_| ());
+        }
+        for &byte in &bytes[..n] {
+            if let Some(frame) = lines.push(byte).map_err(|_| ())? {
+                accept(frame)?;
+            }
+        }
+    }
+}
+
+pub(super) fn send(message: Option<String>) -> Result<(), ()> {
+    if let Some(line) = message {
+        let mut out = std::io::stdout().lock();
+        out.write_all(line.as_bytes()).map_err(|_| ())?;
+        out.write_all(b"\n").map_err(|_| ())?;
+        out.flush().map_err(|_| ())?;
+    }
+    Ok(())
+}
+
+// Only this pump owns delivery order. The worker reports each completed
+// flush so a blocked output pipe cannot disable the reader or expiry clock.
+struct Outbox {
+    writer: SyncSender<String>,
+    queued: Vec<(Instant, usize)>,
+    bytes: usize,
+}
+
+impl Outbox {
+    fn push(&mut self, line: Option<String>) -> Result<(), ()> {
+        if let Some(line) = line {
+            if self.queued.len() >= 16 || self.bytes + line.len() > 4 * crate::MAX_MESSAGE_BYTES {
+                return Err(());
+            }
+            let n = line.len();
+            self.writer.try_send(line).map_err(|_| ())?;
+            self.queued.push((Instant::now(), n));
+            self.bytes += n;
+        }
+        Ok(())
+    }
+    fn wait(&self, ms: Option<u64>) -> Result<Option<u64>, ()> {
+        let Some((at, _)) = self.queued.first() else {
+            return Ok(ms);
+        };
+        let age = at.elapsed().as_millis() as u64;
+        if age >= 2000 {
+            return Err(());
+        }
+        Ok(Some(ms.unwrap_or(2000).min(2000 - age)))
+    }
+}
+
+pub(super) fn check_backpressure() {
+    let (writer, _rx) = mpsc::sync_channel(16);
+    let mut out = Outbox { writer, queued: Vec::new(), bytes: 0 };
+    for _ in 0..16 {
+        out.push(Some("test".to_string())).unwrap();
+    }
+    assert!(out.push(Some("overflow".to_string())).is_err());
+    out.queued[0].0 = Instant::now() - Duration::from_secs(3);
+    assert!(out.wait(None).is_err());
+    let (writer, _rx) = mpsc::sync_channel(16);
+    let mut out = Outbox { writer, queued: Vec::new(), bytes: 0 };
+    for _ in 0..4 {
+        out.push(Some("x".repeat(crate::MAX_MESSAGE_BYTES))).unwrap();
+    }
+    assert!(out.push(Some("overflow".to_string())).is_err());
+}
+
+fn pump<'a>(
+    driver: &mut Driver<'a>,
+    rx: &Receiver<Event>,
+    jobs: &SyncSender<Work<'a>>,
+    mut out: Outbox,
+) -> Result<(), ()> {
+    let mut polled = Instant::now();
+    let mut eof = false;
+    loop {
+        while let Some(message) = driver.expire() {
+            out.push(Some(message))?;
+        }
+        if eof && driver.idle() && out.queued.is_empty() {
+            return Ok(());
+        }
+        if !eof && polled.elapsed() >= Duration::from_millis(50) {
+            polled = Instant::now();
+            for frame in driver.poll_source()? {
+                out.push(Some(frame))?;
+            }
+        }
+        if let Some(permit) = driver.take() {
+            jobs.send(permit).map_err(|_| ())?;
+        }
+        let event = match out.wait(driver.wait_ms())? {
+            None => rx.recv().map_err(|_| ())?,
+            Some(ms) => match rx.recv_timeout(Duration::from_millis(ms)) {
+                Ok(event) => event,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(_) => return Err(()),
+            },
+        };
+        match event {
+            Event::End => eof = true,
+            Event::Failed => return Err(()),
+            Event::Written => {
+                out.bytes -= out.queued.remove(0).1;
+            }
+            Event::Frame(line) => out.push(driver.receive(&line)?)?,
+            Event::Done(result) => out.push(driver.finish(result)?)?,
+        }
+    }
+}
+
+pub(super) fn run(mut driver: Driver<'_>) -> Result<(), ()> {
+    let (tx, rx) = mpsc::sync_channel(8);
+    let (jobs, work) = mpsc::sync_channel::<Work<'_>>(1);
+    let (writer, lines) = mpsc::sync_channel::<String>(16);
+    let out = Outbox { writer, queued: Vec::new(), bytes: 0 };
+    let flushed = tx.clone();
+    std::thread::Builder::new()
+        .spawn(move || {
+            while let Ok(line) = lines.recv() {
+                if send(Some(line)).is_err() {
+                    let _ = flushed.send(Event::Failed);
+                    return;
+                }
+                if flushed.send(Event::Written).is_err() {
+                    return;
+                }
+            }
+        })
+        .map_err(|_| ())?;
+    let reader = tx.clone();
+    // A blocked stdin read cannot be interrupted portably. Fatal output failure
+    // requires process exit. On EOF the reader has already sent its last event.
+    std::thread::Builder::new()
+        .spawn(move || {
+            let result = read_lines(|line| reader.send(Event::Frame(line)).map_err(|_| ()));
+            let end = if result.is_ok() { Event::End } else { Event::Failed };
+            let _ = reader.send(end);
+        })
+        .map_err(|_| ())?;
+    let start = driver.clock();
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new()
+            .spawn_scoped(scope, move || {
+                while let Ok(permit) = work.recv() {
+                    let result = permit.invoke(start.elapsed().as_millis() as u64);
+                    if tx.send(Event::Done(result)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|_| ())?;
+        let result = pump(&mut driver, &rx, &jobs, out);
+        driver.shutdown();
+        drop(jobs);
+        drop(rx);
+        worker.join().map_err(|_| ())?;
+        result
+    })
+}

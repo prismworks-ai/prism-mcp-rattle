@@ -1,0 +1,18 @@
+# Local AI session history and machine-specific files
+/.ai-context/
+.DS_Store
+__pycache__/
+
+# Local configuration and credential material
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+/build/
+/bazel-*
+/.venv/
+/tools/schema/node_modules/
+/tools/peer/node_modules/
+/tools/peer/dist/
+/starter/node_modules/

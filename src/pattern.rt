@@ -1,0 +1,270 @@
+//! Bounded, non-backtracking regular expressions for schema strings and keys.
+#![dialect(Rust)]
+
+use crate::catalog::SchemaError;
+
+pub(super) struct Pattern {
+    alternatives: Vec<Branch>,
+}
+
+struct Branch {
+    start: bool,
+    end: bool,
+    pieces: Vec<(Atom, usize, usize)>,
+}
+
+enum Atom {
+    Dot,
+    Unicode(bool, &'static [u32]),
+    Class(bool, Vec<(char, char)>),
+}
+
+impl Atom {
+    fn accepts(&self, c: char) -> bool {
+        match self {
+            Self::Dot => !matches!(c, '\r' | '\n' | '\u{2028}' | '\u{2029}'),
+            Self::Unicode(yes, bounds) => {
+                let position = match bounds.binary_search(&(c as u32)) {
+                    Ok(i) => i + 1,
+                    Err(i) => i,
+                };
+                (position % 2 == 1) == *yes
+            }
+            Self::Class(yes, ranges) => ranges.iter().any(|(a, b)| *a <= c && c <= *b) == *yes,
+        }
+    }
+}
+
+fn next(chars: &[char], pos: &mut usize) -> Option<char> {
+    let c = *chars.get(*pos)?;
+    *pos += 1;
+    Some(c)
+}
+
+fn literal(c: char, chars: &[char], pos: &mut usize) -> Option<char> {
+    if c != '\\' {
+        return Some(c);
+    }
+    match next(chars, pos)? {
+        'n' => Some('\n'),
+        't' => Some('\t'),
+        'r' => Some('\r'),
+        'f' => Some('\u{c}'),
+        'v' => Some('\u{b}'),
+        c if "^$\\.*+?()[]{}|/-".contains(c) => Some(c),
+        _ => None,
+    }
+}
+
+fn atom(c: char, chars: &[char], pos: &mut usize) -> Option<Atom> {
+    if c == '.' {
+        return Some(Atom::Dot);
+    }
+    if c == '[' {
+        let yes = chars.get(*pos) != Some(&'^');
+        if !yes {
+            *pos += 1;
+        }
+        let mut ranges = Vec::new();
+        loop {
+            let first = next(chars, pos)?;
+            if first == ']' {
+                break;
+            }
+            let a = literal(first, chars, pos)?;
+            let mut b = a;
+            if chars.get(*pos) == Some(&'-') && chars.get(*pos + 1) != Some(&']') {
+                *pos += 1;
+                b = literal(next(chars, pos)?, chars, pos)?;
+                if b < a {
+                    return None;
+                }
+            }
+            ranges.push((a, b));
+        }
+        return Some(Atom::Class(yes, ranges));
+    }
+    if c == '\\' {
+        match chars.get(*pos).copied()? {
+            'c' => {
+                *pos += 1;
+                let c = next(chars, pos)?;
+                if !c.is_ascii_alphabetic() {
+                    return None;
+                }
+                let control = (c as u8 % 32) as char;
+                return Some(Atom::Class(true, vec![(control, control)]));
+            }
+            code @ ('s' | 'S') => {
+                *pos += 1;
+                return Some(Atom::Class(
+                    code == 's',
+                    vec![
+                        ('\t', '\r'),
+                        (' ', ' '),
+                        ('\u{a0}', '\u{a0}'),
+                        ('\u{1680}', '\u{1680}'),
+                        ('\u{2000}', '\u{200a}'),
+                        ('\u{2028}', '\u{2029}'),
+                        ('\u{202f}', '\u{202f}'),
+                        ('\u{205f}', '\u{205f}'),
+                        ('\u{3000}', '\u{3000}'),
+                        ('\u{feff}', '\u{feff}'),
+                    ],
+                ));
+            }
+            code @ ('d' | 'D' | 'w' | 'W') => {
+                *pos += 1;
+                let mut ranges = vec![('0', '9')];
+                if matches!(code, 'w' | 'W') {
+                    ranges.push(('a', 'z'));
+                    ranges.push(('A', 'Z'));
+                    ranges.push(('_', '_'));
+                }
+                return Some(Atom::Class(matches!(code, 'd' | 'w'), ranges));
+            }
+            code @ ('p' | 'P') => {
+                *pos += 1;
+                if next(chars, pos)? != '{' {
+                    return None;
+                }
+                let mut name = String::new();
+                loop {
+                    let ch = next(chars, pos)?;
+                    if ch == '}' {
+                        break;
+                    }
+                    name.push(ch);
+                }
+                let bounds = match name.as_str() {
+                    "L" | "Letter" => crate::unicode_classes::LETTER,
+                    "digit" | "Nd" | "Decimal_Number" => crate::unicode_classes::DIGIT,
+                    _ => return None,
+                };
+                return Some(Atom::Unicode(code == 'p', bounds));
+            }
+            _ => {}
+        }
+    }
+    if "^$*+?(){}]".contains(c) {
+        return None;
+    }
+    let ch = literal(c, chars, pos)?;
+    Some(Atom::Class(true, vec![(ch, ch)]))
+}
+
+fn count(chars: &[char], pos: &mut usize) -> Option<usize> {
+    let mut digits = String::new();
+    while let Some(&c) = chars.get(*pos) {
+        if !c.is_ascii_digit() {
+            break;
+        }
+        digits.push(c);
+        *pos += 1;
+    }
+    digits.parse().ok()
+}
+
+fn parse(chars: &[char]) -> Option<Pattern> {
+    let mut alternatives = Vec::new();
+    let mut i = 0;
+    loop {
+        let start = chars.get(i) == Some(&'^');
+        if start {
+            i += 1;
+        }
+        let mut pieces = Vec::new();
+        while i < chars.len() && !matches!(chars[i], '|' | '$') {
+            let item = atom(next(chars, &mut i)?, chars, &mut i)?;
+            let (min, max) = match chars.get(i) {
+                Some('*') => {
+                    i += 1;
+                    (0, usize::MAX)
+                }
+                Some('+') => {
+                    i += 1;
+                    (1, usize::MAX)
+                }
+                Some('?') => {
+                    i += 1;
+                    (0, 1)
+                }
+                Some('{') => {
+                    i += 1;
+                    let a = count(chars, &mut i)?;
+                    let mut b = a;
+                    if chars.get(i) == Some(&',') {
+                        i += 1;
+                        b = if chars.get(i) == Some(&'}') { usize::MAX } else { count(chars, &mut i)? };
+                    }
+                    if next(chars, &mut i)? != '}' || b < a {
+                        return None;
+                    }
+                    (a, b)
+                }
+                _ => (1, 1),
+            };
+            pieces.push((item, min, max));
+        }
+        let end = chars.get(i) == Some(&'$');
+        if end {
+            i += 1;
+        }
+        alternatives.push(Branch { start, end, pieces });
+        if i == chars.len() {
+            break;
+        }
+        if next(chars, &mut i)? != '|' {
+            return None;
+        }
+    }
+    Some(Pattern { alternatives })
+}
+
+impl Pattern {
+    pub(super) fn compile(source: &str) -> Result<Self, SchemaError> {
+        if source.len() > 512 {
+            return Err(SchemaError::Limit);
+        }
+        parse(&source.chars().collect::<Vec<_>>()).ok_or(SchemaError::Unsupported("pattern".to_string()))
+    }
+
+    pub(super) fn matches(&self, text: &str, budget: &mut usize) -> Result<bool, &'static str> {
+        *budget = budget.checked_sub(text.len()).ok_or("limit")?;
+        let chars: Vec<char> = text.chars().collect();
+        let size = chars.len() + 1;
+        for branch in &self.alternatives {
+            *budget = budget.checked_sub(size).ok_or("limit")?;
+            let mut reachable = vec![!branch.start; size];
+            reachable[0] = true;
+            for (item, min, max) in &branch.pieces {
+                let cost = match item {
+                    Atom::Class(_, v) => v.len() + 1,
+                    _ => 1,
+                };
+                *budget = budget.checked_sub(size * cost).ok_or("limit")?;
+                // For every end position, keep the latest reachable start
+                // satisfying min. It has the shortest run to check against max.
+                let mut ends = vec![false; size];
+                let mut run = 0;
+                let mut last = None;
+                for i in 0..size {
+                    if i > 0 && !item.accepts(chars[i - 1]) {
+                        run = i;
+                    }
+                    if i >= *min && reachable[i - min] {
+                        last = Some(i - min);
+                    }
+                    if let Some(j) = last {
+                        ends[i] = j >= run && i - j <= *max;
+                    }
+                }
+                reachable = ends;
+            }
+            if reachable[size - 1] || (!branch.end && reachable.contains(&true)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}

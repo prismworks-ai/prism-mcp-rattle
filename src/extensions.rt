@@ -1,0 +1,221 @@
+//! Explicit, frozen extension methods. No dynamic loading, fallback or core overrides.
+#![dialect(Rust)]
+
+use crate::catalog::Context;
+use crate::client::{Error, Reply};
+use crate::envelope::{classify, Kind};
+use crate::interactions::quote;
+use crate::json::{self, Value};
+use crate::{metadata, replies, schema, wire};
+
+/// An explicitly linked extension with one or more namespaced operations.
+pub struct Descriptor {
+    /// Reverse DNS namespace and name, for example org.example/labels.
+    pub id: &'static str,
+    /// Supported core revision.
+    pub protocol: &'static str,
+    /// Extension settings revision. None selects empty settings.
+    pub revision: Option<&'static str>,
+    /// Required descriptor IDs. Missing dependencies and cycles fail at startup.
+    pub dependencies: Vec<&'static str>,
+    /// Operations under this descriptor's namespace.
+    pub routes: Vec<Route>,
+}
+
+/// A bounded, synchronous query. Providers must be pure and nonblocking.
+pub struct Route {
+    /// Full method, prefixed with the descriptor ID and a slash.
+    pub method: &'static str,
+    /// Explicit policy action.
+    pub action: &'static str,
+    /// Object schema for params without _meta.
+    pub input: &'static str,
+    /// Object schema for result.value.
+    pub output: &'static str,
+    /// Maximum encoded bytes for each payload, at most 64 KiB.
+    pub limit: usize,
+    /// Representative input and output JSON for startup validation.
+    pub example: (&'static str, &'static str),
+    /// Server policy, given the trusted principal, action and validated input.
+    pub authorize: fn(&Context, &str, &str) -> bool,
+    /// Server handler. Client-only definitions can supply None.
+    pub handler: Option<fn(&Context, &str) -> Result<String, ()>>,
+}
+
+struct Entry {
+    route: Route,
+    input: schema::Schema,
+    output: schema::Schema,
+}
+
+struct Feature {
+    id: &'static str,
+    settings: String,
+    dependencies: Vec<&'static str>,
+    entries: Vec<Entry>,
+}
+
+/// Compiled per-connection method table. Only explicitly supplied descriptors exist.
+pub struct Registry {
+    features: Vec<Feature>,
+    pub(super) peer: Vec<&'static str>,
+}
+
+fn segment(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 63 && s.as_bytes()[0].is_ascii_alphabetic()
+        && s.as_bytes()[s.len()-1].is_ascii_alphanumeric()
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn namespace(id: &str) -> bool {
+    let Some((host, name)) = id.split_once('/') else { return false; };
+    id.len() <= 128 && host.contains('.') && host.split('.').all(segment)
+        && segment(name) && host != "io.modelcontextprotocol" && host == host.to_ascii_lowercase()
+}
+
+fn payload(plan: &schema::Schema, raw: &str, limit: usize) -> Result<String, ()> {
+    if raw.len() > limit { return Err(()); }
+    let v = json::decode(raw).map_err(|_| ())?;
+    if v.get("_meta").is_some() || plan.check(&v).is_err() { return Err(()); }
+    let text = v.encode();
+    if text.len() > limit { return Err(()); }
+    Ok(text)
+}
+
+impl Registry {
+    /// Validate the complete graph and compile the query contracts.
+    ///
+    /// # Arguments
+    /// One to sixteen explicitly trusted descriptors for the pinned revision.
+    ///
+    /// # Returns
+    /// An immutable set of contracts in dependency order.
+    ///
+    /// # Errors
+    /// Reject duplicate or reserved names, cycles, unsupported contracts and bad examples.
+    ///
+    /// # MCP
+    /// Negotiate extensions on each request. Require matching revision settings.
+    ///
+    /// # Verification
+    /// Independent label descriptor, collisions, schema failures and disabled paths tested.
+    ///
+    /// # Example
+    /// let registry = Registry::freeze(vec![labels()]).unwrap();
+    pub fn freeze(mut definitions: Vec<Descriptor>) -> Result<Self, ()> {
+        if definitions.is_empty() || definitions.len() > 16 { return Err(()); }
+        let mut features: Vec<Feature> = Vec::new();
+        while !definitions.is_empty() {
+            let at = definitions.iter().position(|d| d.dependencies.len() <= 16
+                && d.dependencies.iter().all(|key| features.iter().any(|f| f.id == *key))).ok_or(())?;
+            let d = definitions.remove(at);
+            if !namespace(d.id) || features.iter().any(|f| f.id == d.id) || d.protocol != wire::REVISION
+                || d.routes.is_empty() || d.routes.len() > 4 { return Err(()); }
+            let settings = match d.revision {
+                None => "{}".to_string(),
+                Some(s) if !s.is_empty() && s.len() <= 64 => format!(r#"{{"revision":{}}}"#, quote(s)),
+                _ => return Err(()),
+            };
+            let mut entries: Vec<Entry> = Vec::new();
+            for route in d.routes {
+                let suffix = route.method.strip_prefix(d.id).and_then(|s| s.strip_prefix('/')).ok_or(())?;
+                if !segment(suffix) || wire::describe(route.method).is_some()
+                    || entries.iter().any(|e| e.route.method == route.method)
+                    || route.action.is_empty() || route.action.len() > 128 || !(1..=65536).contains(&route.limit) {
+                    return Err(());
+                }
+                let input = schema::compile(route.input).map_err(|_| ())?;
+                let output = schema::compile(route.output).map_err(|_| ())?;
+                payload(&input, route.example.0, route.limit)?;
+                payload(&output, route.example.1, route.limit)?;
+                entries.push(Entry { route, input, output });
+            }
+            features.push(Feature { id: d.id, settings, dependencies: d.dependencies, entries });
+        }
+        Ok(Self { features, peer: Vec::new() })
+    }
+
+    pub(super) fn ready(&self) -> bool {
+        self.features.iter().all(|f| f.entries.iter().all(|e| e.route.handler.is_some()))
+    }
+
+    pub(super) fn field(&self) -> String {
+        let pairs = self.features.iter().map(|f| format!("{}:{}", quote(f.id), f.settings))
+            .collect::<Vec<_>>().join(",");
+        format!(r#""extensions":{{{}}}"#, pairs)
+    }
+
+    fn required(&self, feature: &Feature) -> String {
+        let mut keys = vec![feature.id];
+        let mut fields = Vec::new();
+        for f in self.features.iter().rev() {
+            if keys.contains(&f.id) {
+                keys.extend(f.dependencies.iter().copied());
+                fields.push(format!("{}:{}", quote(f.id), f.settings));
+            }
+        }
+        format!(r#""extensions":{{{}}}"#, fields.join(","))
+    }
+
+    fn offered(&self, caps: &Value<'_>) -> Vec<&'static str> {
+        let mut accepted = Vec::new();
+        if let Some(ext) = caps.get("extensions") {
+            for f in &self.features {
+                if f.dependencies.iter().all(|k| accepted.contains(k))
+                    && ext.get(f.id).is_some_and(|s| s.encode() == f.settings) { accepted.push(f.id); }
+            }
+        }
+        accepted
+    }
+
+    pub(super) fn discovered(&mut self, caps: &Value<'_>) {
+        self.peer = self.offered(caps);
+    }
+
+    fn find(&self, method: &str) -> Option<(&Feature, &Entry)> {
+        self.features.iter().find_map(|f| f.entries.iter().find(|e| e.route.method == method).map(|e| (f, e)))
+    }
+
+    pub(super) fn known(&self, method: &str) -> bool {
+        self.find(method).is_some()
+    }
+
+    pub(super) fn fields(&self, method: &str, raw: &str) -> Result<String, Error> {
+        let (f, e) = self.find(method).ok_or(Error::Unsupported)?;
+        if !self.peer.contains(&f.id) { return Err(Error::Unsupported); }
+        let s = payload(&e.input, raw, e.route.limit).map_err(|_| Error::Input("extension"))?;
+        Ok(if s == "{}" { String::new() } else { format!(",{}", &s[1..s.len()-1]) })
+    }
+
+    pub(super) fn reply(&self, method: &str, value: &Value<'_>) -> Result<Reply, Error> {
+        let (_, e) = self.find(method).ok_or(Error::Unsupported)?;
+        if classify(value) == Kind::Error {
+            let code = value.get("error").and_then(|v| v.get("code")).ok_or(Error::Malformed)?;
+            return Err(Error::Protocol(code.encode().parse().map_err(|_| Error::Malformed)?));
+        }
+        let result = value.get("result").ok_or(Error::Malformed)?;
+        if classify(value) != Kind::Result || !metadata::result_valid(result)
+            || result.text("resultType") != Some("complete") { return Err(Error::Malformed); }
+        let raw = result.get("value").ok_or(Error::Malformed)?.encode();
+        payload(&e.output, &raw, e.route.limit).map(Reply::Extension).map_err(|_| Error::Output("extension"))
+    }
+
+    pub(super) fn dispatch(&self, method: &str, id: &str, params: &Value<'_>, caps: &Value<'_>,
+                            ctx: &Context, server: &crate::server::Server) -> String {
+        let Some((f, e)) = self.find(method) else { return replies::internal(id); };
+        if !self.offered(caps).contains(&f.id) {
+            return format!(r#"{{"jsonrpc":"2.0","id":{},"error":{{"code":-32021,"message":"Missing extension.","data":{{"requiredCapabilities":{{{}}}}}}}}}"#, id, self.required(f));
+        }
+        let invalid = || replies::fault(id, -32602, "Extension unavailable.");
+        let Value::Object(entries) = params else { return invalid(); };
+        let raw = format!("{{{}}}", entries.iter().filter(|(k,_)| k != "_meta")
+            .map(|(k,v)| format!("{}:{}", quote(k), v.encode())).collect::<Vec<_>>().join(","));
+        let Ok(input) = payload(&e.input, &raw, e.route.limit) else { return invalid(); };
+        if !(e.route.authorize)(ctx, e.route.action, &input) || ctx.cancelled() { return invalid(); }
+        let Some(handler) = e.route.handler else { return invalid(); };
+        let Ok(output) = handler(ctx, &input).and_then(|s| payload(&e.output, &s, e.route.limit)) else {
+            return replies::internal(id);
+        };
+        replies::complete(server, id, &format!(r#""value":{}"#, output))
+    }
+}

@@ -1,0 +1,164 @@
+//! Encode server messages. Only pre-encoded JSON fragments and fixed keys enter envelopes.
+#![dialect(Rust)]
+
+use crate::catalog::{Catalog, Context, Error, Record};
+use crate::json::{self, Value};
+use crate::server::Server;
+
+fn quote(s: &str) -> String {
+    Value::Text(s.to_string()).encode()
+}
+
+pub(super) fn fault(id: &str, code: i32, message: &str) -> String {
+    format!(r#"{{"jsonrpc":"2.0","id":{},"error":{{"code":{},"message":{}}}}}"#, id, code, quote(message))
+}
+
+pub(super) fn internal(id: &str) -> String {
+    fault(id, -32603, "Internal error")
+}
+
+pub(super) fn progress(token: &str) -> String {
+    format!(
+        r#"{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":{},"progress":1,"message":"Tool call admitted."}}}}"#,
+        token
+    )
+}
+
+pub(super) fn complete(server: &Server, id: &str, body: &str) -> String {
+    let info = format!(r#"{{"name":{},"version":{}}}"#, quote(server.name), quote(server.version));
+    let message = format!(
+        r#"{{"jsonrpc":"2.0","id":{},"result":{{"resultType":"complete","_meta":{{"io.modelcontextprotocol/serverInfo":{}}},{}}}}}"#,
+        id, info, body
+    );
+    if message.len() > crate::MAX_MESSAGE_BYTES {
+        return internal(id);
+    }
+    message
+}
+
+pub(super) fn discover(
+    server: &Server,
+    id: &str,
+    tools: bool,
+    service: Option<&crate::primitives::Service>,
+    hints: String,
+    subscriptions: bool,
+    extra: &str,
+) -> String {
+    use crate::wire::Method;
+    let mut caps = Vec::new();
+    if !extra.is_empty() { caps.push(extra); }
+    if tools {
+        caps.push(if subscriptions { r#""tools":{"listChanged":true}"# } else { r#""tools":{}"# });
+    }
+    if let Some(s) = service {
+        if s.supports(&Method::ListResources) {
+            caps.push(if subscriptions {
+                r#""resources":{"listChanged":true, "subscribe":true}"#
+            } else {
+                r#""resources":{}"#
+            });
+        }
+        if s.supports(&Method::ListPrompts) {
+            caps.push(if subscriptions { r#""prompts":{"listChanged":true}"# } else { r#""prompts":{}"# });
+        }
+        if s.supports(&Method::Complete) {
+            caps.push(r#""completions":{}"#);
+        }
+    }
+    complete(
+        server,
+        id,
+        &format!(
+            r#""supportedVersions":[{}],"capabilities":{{{}}},{}"#,
+            quote(crate::wire::REVISION),
+            caps.join(","),
+            hints
+        ),
+    )
+}
+
+pub(super) fn list(
+    server: &Server,
+    catalog: &Catalog<'_>,
+    context: &Context,
+    id: &str,
+    pages: &mut crate::paging::Pages,
+    cursor: Option<&str>,
+    now: u64,
+) -> String {
+    // Schemas and names are immutable. Re-evaluate the entire host view,
+    // including the descriptions, before looking up an offset.
+    let mut visible = Vec::new();
+    let mut keys = Vec::new();
+    let mut bytes = 0;
+    for name in catalog.names() {
+        if let Some(view) = (server.visible)(context, name) {
+            bytes += name.len() + view.description.len() + 1;
+            if bytes > crate::MAX_MESSAGE_BYTES {
+                return internal(id);
+            }
+            keys.push(format!("{}\0{}", name, view.description));
+            visible.push((name, view));
+        }
+    }
+    let window = match pages.window("tools/list", keys, cursor, now, u64::MAX) {
+        Ok(window) => window,
+        Err(err) => return err.reply(id),
+    };
+    let mut tools = String::new();
+    for (name, view) in &visible[window.range] {
+        let Some((input, output)) = catalog.schemas(name) else {
+            return internal(id);
+        };
+        // Schemas were compiled at freeze. Compact them to keep embedded newlines off stdout.
+        let (Ok(i), Ok(o)) = (json::decode(input), json::decode(output)) else {
+            return internal(id);
+        };
+        if !tools.is_empty() {
+            tools.push(',');
+        }
+        tools.push_str(&format!(
+            r#"{{"name":{},"description":{},"inputSchema":{},"outputSchema":{}}}"#,
+            quote(name),
+            quote(view.description),
+            i.encode(),
+            o.encode()
+        ));
+        if tools.len() > crate::MAX_MESSAGE_BYTES {
+            return internal(id);
+        }
+    }
+    complete(
+        server,
+        id,
+        &format!(r#""tools":[{}],{}"#, tools, pages.hints(now, window.until, window.next.as_deref())),
+    )
+}
+
+pub(super) fn tool_error(server: &Server, id: &str, message: &str) -> String {
+    complete(server, id, &format!(r#""content":[{{"type":"text","text":{}}}],"isError":true"#, quote(message)))
+}
+
+pub(super) fn outcome(server: &Server, id: &str, result: Result<Record, Error>) -> String {
+    let record = match result {
+        Ok(record) => record,
+        Err(Error::Handler) => return tool_error(server, id, "Tool execution failed."),
+        Err(Error::Stale) => return fault(id, -32000, "Tool call expired."),
+        Err(_) => return internal(id),
+    };
+    let object = encode_record(&record);
+    if object.len() > crate::MAX_MESSAGE_BYTES {
+        return internal(id);
+    }
+    complete(
+        server,
+        id,
+        &format!(r#""content":[{{"type":"text","text":{}}}],"structuredContent":{}"#, quote(&object), object),
+    )
+}
+
+pub(super) fn encode_record(record: &Record) -> String {
+    // Permit::invoke checked this exact immutable record before returning.
+    crate::schema::encode(record).unwrap()
+}

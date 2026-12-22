@@ -1,0 +1,105 @@
+//! Request-local declarations. Identity is self-reported and grants no authority.
+#![dialect(Rust)]
+
+use crate::json::Value;
+use crate::protocol::{Fault, Id};
+use crate::wire::REVISION;
+
+pub(super) const VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+const CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
+const CLIENT: &str = "io.modelcontextprotocol/clientInfo";
+const SERVER: &str = "io.modelcontextprotocol/serverInfo";
+
+pub(super) struct Metadata<'a> {
+    pub(super) capabilities: &'a Value<'a>,
+    pub(super) progress: Option<Id<'a>>,
+    pub(super) client: Option<&'a Value<'a>>,
+}
+
+fn key_valid(key: &str, prefix_required: bool) -> bool {
+    let name = if let Some((prefix, name)) = key.split_once('/') {
+        for label in prefix.split('.') {
+            let bytes = label.as_bytes();
+            if bytes.is_empty() || !bytes[0].is_ascii_alphabetic()
+                || !bytes[bytes.len() - 1].is_ascii_alphanumeric()
+                || !bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-') {
+                return false;
+            }
+        }
+        name
+    } else {
+        if prefix_required { return false; }
+        key
+    };
+    let bytes = name.as_bytes();
+    bytes.is_empty() || (bytes[0].is_ascii_alphanumeric()
+        && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+        && bytes.iter().all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'.' | b'-' | b'_')))
+}
+
+fn keys_valid(meta: &Value<'_>) -> bool {
+    matches!(meta, Value::Object(fields) if fields.iter().all(|(key, _)| key_valid(key, false)))
+}
+
+fn identity_valid(info: &Value<'_>) -> bool {
+    info.text("name").is_some() && info.text("version").is_some()
+        && ["title", "description", "websiteUrl"].iter().all(|key| info.optional_text(key))
+        && matches!(info.get("icons"), None | Some(Value::Array(_)))
+}
+
+pub(super) fn capabilities_valid(caps: &Value<'_>) -> bool {
+    if !matches!(caps, Value::Object(_)) { return false; }
+    for key in ["experimental", "extensions"] {
+        if let Some(value) = caps.get(key) {
+            let Value::Object(entries) = value else { return false; };
+            for (name, settings) in entries {
+                if (key == "extensions" && !key_valid(name, true)) || !matches!(settings, Value::Object(_)) {
+                    return false;
+                }
+            }
+        }
+    }
+    for key in ["roots", "sampling", "elicitation"] {
+        if !caps.optional_object(key) { return false; }
+    }
+    if let Some(sample) = caps.get("sampling") {
+        if !sample.optional_object("tools") || !sample.optional_object("context") { return false; }
+    }
+    if let Some(elicit) = caps.get("elicitation") {
+        if !elicit.optional_object("form") || !elicit.optional_object("url") { return false; }
+    }
+    true
+}
+
+pub(super) fn request<'a>(params: &'a Value<'a>) -> Result<Metadata<'a>, Fault> {
+    let missing = Fault::params("metadata", "/params/_meta");
+    let meta = params.get("_meta").ok_or(missing)?;
+    if !keys_valid(meta) { return Err(missing); }
+    let version = meta.text(VERSION).ok_or(Fault::params(
+        "version", "/params/_meta/io.modelcontextprotocol~1protocolVersion"))?;
+    if version != REVISION { return Err(Fault::unsupported()); }
+
+    let bad_caps = Fault::params("capabilities", "/params/_meta/io.modelcontextprotocol~1clientCapabilities");
+    let capabilities = meta.get(CAPABILITIES).ok_or(bad_caps)?;
+    if !capabilities_valid(capabilities) { return Err(bad_caps); }
+    let client = meta.get(CLIENT);
+    if let Some(info) = client {
+        if !identity_valid(info) {
+            return Err(Fault::params("client_info", "/params/_meta/io.modelcontextprotocol~1clientInfo"));
+        }
+    }
+    let progress = match meta.get("progressToken") {
+        None => None,
+        Some(value) => Some(Id::parse(value).ok_or(Fault::params("progress_token", "/params/_meta/progressToken"))?),
+    };
+    Ok(Metadata { capabilities, progress, client })
+}
+
+pub(super) fn result_valid(result: &Value<'_>) -> bool {
+    let Some(meta) = result.get("_meta") else { return true; };
+    if !keys_valid(meta) { return false; }
+    match meta.get(SERVER) {
+        None => true,
+        Some(info) => identity_valid(info),
+    }
+}

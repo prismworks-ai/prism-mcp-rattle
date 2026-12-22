@@ -1,0 +1,64 @@
+//! Direct API examples and a verdict-only adapter for the pinned draft cases.
+#![dialect(Rust)]
+
+use crate::catalog::{Scalar, SchemaError};
+use crate::schema::{self, Schema};
+
+pub(super) fn probe() {
+    crate::stdio::read_lines(|line| {
+        let mut fields = line.split('\t');
+        let source = fields.next().ok_or(())?;
+        let instance = fields.next().ok_or(())?;
+        let resources = fields.next().ok_or(())?;
+        if fields.next().is_some() {
+            return Err(());
+        }
+        match Schema::with_resources(source, resources).and_then(|plan| plan.validate_json(instance)) {
+            Ok(valid) => println!("{}", valid),
+            Err(_) => println!("error"),
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+pub(super) fn check() {
+    let schema = Schema::compile(r#"{"multipleOf":0.01}"#).unwrap();
+    assert_eq!(schema.validate_json("1.23"), Ok(true));
+    assert_eq!(schema.validate_json("1.23000000000000000001"), Ok(false));
+    let local = Schema::with_resources(r#"{"$ref":"urn:price"}"#, r#"{"urn:price":{"minimum":0}}"#).unwrap();
+    assert_eq!(local.validate_json("-1e-9999"), Ok(false));
+    assert_eq!(local.validate_json("-0"), Ok(true));
+    assert_eq!(local.validate_json("1e1000001"), Err(SchemaError::Limit));
+    assert!(local.validate_json("1 2").is_err());
+    let exact = Schema::compile(r#"{"enum":[9007199254740993,1e50000]}"#).unwrap();
+    assert_eq!(exact.validate_json("9007199254740992"), Ok(false));
+    assert_eq!(exact.validate_json("90071992547409930e-1"), Ok(true));
+    assert_eq!(exact.validate_json("10e49999"), Ok(true));
+    let repeat = Schema::compile(r#"{"pattern":"^a[0-9]{2,3}$|^z+$"}"#).unwrap();
+    assert_eq!(repeat.validate_json(r#""a23""#), Ok(true));
+    assert_eq!(repeat.validate_json(r#""a2345""#), Ok(false));
+    let cycle = Schema::compile(r##"{"not":{"$ref":"#"}}"##).unwrap();
+    assert_eq!(cycle.validate_json("null"), Err(SchemaError::Limit));
+    for invalid in [
+        r##"{"$ref":"#/const","const":true}"##,
+        r##"{"$ref":"#/$defs/bad"}"##,
+        r#"{"$ref":"file:///tmp/no"}"#,
+        r#"{"$defs":{"a":{"$anchor":"dup"},"b":{"$anchor":"dup"}}}"#,
+        r#"{"$defs":{"a":{"$id":"urn:x"},"b":{"$id":"urn:x"}}}"#,
+        r#"{"$schema":"https://json-schema.org/draft/2019-09/schema"}"#,
+        r#"{"pattern":"(a+)+"}"#,
+        r#"{"type":["string","string"]}"#,
+        r#"{"minItems":1.1}"#,
+        r#"{"multipleOf":-0}"#,
+        r#"{"oneOf":[]}"#,
+    ] {
+        assert!(Schema::compile(invalid).is_err());
+    }
+    let input = schema::compile(r#"{"type":"object"}"#).unwrap();
+    for token in ["0,\"x\":1", " 1", "true", "01", "null"] {
+        assert!(input.validate(&vec![("k".to_string(), Scalar::Number(token.to_string()))]).is_err());
+    }
+    let duplicate = Scalar::Object(vec![("a".to_string(), Scalar::Null), ("a".to_string(), Scalar::Null)]);
+    assert!(input.validate(&vec![("k".to_string(), duplicate)]).is_err());
+}

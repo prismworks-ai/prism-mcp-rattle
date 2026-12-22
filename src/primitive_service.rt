@@ -1,0 +1,160 @@
+//! Resolve registered identities before passing the exact operation to host policy.
+#![dialect(Rust)]
+
+use crate::catalog::{Context, Error};
+use crate::paging::{Failure, Pages};
+use crate::primitives::*;
+use crate::wire::Method;
+use crate::{primitive_wire, template};
+
+pub(super) struct Admission<'a> {
+    service: &'a Service,
+    context: Context,
+    operation: Operation,
+    expires: u64,
+    listing: Option<Answer>,
+}
+
+impl Service {
+    pub(super) fn supports(&self, method: &Method) -> bool {
+        match method {
+            Method::ListResources | Method::ListResourceTemplates | Method::ReadResource => {
+                !self.resources.is_empty() || !self.templates.is_empty()
+            }
+            Method::ListPrompts | Method::GetPrompt => !self.prompts.is_empty(),
+            Method::Complete => self.completions,
+            _ => false,
+        }
+    }
+
+    fn target<'a>(&'a self, op: &Operation) -> Option<&'a str> {
+        match op {
+            Operation::Read(uri) => {
+                // A direct registration takes precedence, even if its policy denies access.
+                if let Some(item) = self.resources.iter().find(|r| &r.uri == uri) {
+                    return Some(&item.uri);
+                }
+                let mut selected = None;
+                for item in &self.templates {
+                    if template::bindings(&item.uri, uri).is_ok() {
+                        if selected.is_some() {
+                            return None;
+                        }
+                        selected = Some(item.uri.as_str());
+                    }
+                }
+                selected
+            }
+            Operation::Get(name, args) => {
+                let p = self.prompts.iter().find(|p| &p.name == name)?;
+                if args.iter().any(|(k, _)| !p.arguments.iter().any(|a| &a.name == k))
+                    || p.arguments.iter().any(|a| a.required && !args.iter().any(|(k, _)| k == &a.name))
+                {
+                    return None;
+                }
+                Some(&p.name)
+            }
+            Operation::Complete(reference, key, _, args) if self.completions => match reference {
+                Reference::Prompt(name) => {
+                    let p = self.prompts.iter().find(|p| &p.name == name)?;
+                    if !p.arguments.iter().any(|a| &a.name == key)
+                        || args.iter().any(|(k, _)| !p.arguments.iter().any(|a| &a.name == k))
+                    {
+                        return None;
+                    }
+                    Some(&p.name)
+                }
+                Reference::Resource(uri) => {
+                    if let Some(item) = self.templates.iter().find(|r| &r.uri == uri) {
+                        let names = template::variables(uri, true).ok()?;
+                        if !names.contains(key) || args.iter().any(|(k, _)| !names.contains(k)) {
+                            return None;
+                        }
+                        return Some(&item.uri);
+                    }
+                    self.resources.iter().find(|r| &r.uri == uri).map(|r| r.uri.as_str())
+                }
+            },
+            _ => None,
+        }
+    }
+
+    pub(super) fn prepare(
+        &self,
+        context: Context,
+        operation: Operation,
+        now: u64,
+    ) -> Result<Admission<'_>, Error> {
+        let mut expires = context.deadline;
+        let mut visible = |key: &str| {
+            if let Some(end) = (self.authorize)(&context, &operation, key) {
+                if end > now {
+                    expires = expires.min(end);
+                    return true;
+                }
+            }
+            false
+        };
+        let listing = match &operation {
+            Operation::Resources => {
+                Some(Answer::Resources(self.resources.iter().filter(|r| visible(&r.uri)).cloned().collect()))
+            }
+            Operation::Templates => {
+                Some(Answer::Templates(self.templates.iter().filter(|r| visible(&r.uri)).cloned().collect()))
+            }
+            Operation::Prompts => {
+                Some(Answer::Prompts(self.prompts.iter().filter(|p| visible(&p.name)).cloned().collect()))
+            }
+            _ => {
+                let target = self.target(&operation).ok_or(Error::Unavailable)?;
+                if !visible(target) {
+                    return Err(Error::Unavailable);
+                }
+                None
+            }
+        };
+        Ok(Admission { service: self, context, operation, expires, listing })
+    }
+}
+
+impl<'a> Admission<'a> {
+    pub(super) fn grant(&self) -> (&Context, u64) {
+        (&self.context, self.expires)
+    }
+
+    pub(super) fn page(
+        &mut self,
+        pages: &mut Pages,
+        cursor: Option<&str>,
+        now: u64,
+    ) -> Result<Option<(u64, Option<String>)>, Failure> {
+        let (method, keys) = match &self.listing {
+            Some(Answer::Resources(list)) => ("resources/list", list.iter().map(|r| r.uri.clone()).collect()),
+            Some(Answer::Templates(list)) => {
+                ("resources/templates/list", list.iter().map(|r| r.uri.clone()).collect())
+            }
+            Some(Answer::Prompts(list)) => ("prompts/list", list.iter().map(|p| p.name.clone()).collect()),
+            _ if matches!(self.operation, Operation::Read(_)) => return Ok(Some((self.expires, None))),
+            _ => return Ok(None),
+        };
+        let window = pages.window(method, keys, cursor, now, self.expires)?;
+        match &mut self.listing {
+            Some(Answer::Resources(list) | Answer::Templates(list)) => *list = list[window.range].to_vec(),
+            Some(Answer::Prompts(list)) => *list = list[window.range].to_vec(),
+            _ => unreachable!(),
+        }
+        Ok(Some((window.until, window.next)))
+    }
+
+    pub(super) fn invoke(self, now: u64) -> Result<String, Error> {
+        if self.context.cancelled() || now >= self.expires {
+            return Err(Error::Stale);
+        }
+        let result = match self.listing {
+            Some(list) => list,
+            None => (self.service.handle)(&self.context, &self.operation)
+                .map_err(|_| Error::InvalidOutput("primitive handler"))?,
+        };
+        primitive_wire::encode(&self.operation, &result).map_err(Error::InvalidOutput)
+    }
+}

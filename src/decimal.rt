@@ -1,0 +1,130 @@
+//! Exact decimal arithmetic on bounded, syntax-checked JSON numbers.
+#![dialect(Rust)]
+
+pub(super) struct Decimal {
+    negative: bool,
+    digits: String,
+    power: i64,
+}
+
+impl Decimal {
+    pub(super) fn parse(raw: &str) -> Option<Self> {
+        let mut parts = raw.split(|c| c == 'e' || c == 'E');
+        let mantissa = parts.next()?;
+        let mut power = parts.next().unwrap_or("0").parse::<i64>().ok()?;
+        if !(-1000000..=1000000).contains(&power) {
+            return None;
+        }
+        let mut digits = String::new();
+        let mut fraction = false;
+        for c in mantissa.chars() {
+            if c == '.' {
+                fraction = true;
+            }
+            if c.is_ascii_digit() {
+                if fraction {
+                    power -= 1;
+                }
+                if c != '0' || !digits.is_empty() {
+                    digits.push(c);
+                }
+            }
+        }
+        while digits.ends_with('0') {
+            digits.pop();
+            power += 1;
+        }
+        if digits.is_empty() {
+            return Some(Self { negative: false, digits: "0".to_string(), power: 0 });
+        }
+        Some(Self { negative: raw.starts_with('-'), digits, power })
+    }
+
+    pub(super) fn key(&self) -> String {
+        format!("{}{}e{}", if self.negative { "-" } else { "" }, self.digits, self.power)
+    }
+
+    pub(super) fn positive(&self) -> bool {
+        !self.negative && self.digits != "0"
+    }
+    pub(super) fn integer(&self) -> bool {
+        self.power >= 0
+    }
+
+    pub(super) fn count(&self) -> Option<usize> {
+        if self.negative || !self.integer() {
+            return None;
+        }
+        // Values larger than every possible instance size need no expansion.
+        let mut n = 0usize;
+        for c in self.digits.bytes() {
+            n = (10 * n + (c - b'0') as usize).min(2000000);
+        }
+        for _ in 0..self.power.min(8) {
+            n = (n * 10).min(2000000);
+        }
+        Some(n)
+    }
+
+    pub(super) fn less(&self, rhs: &Self) -> bool {
+        if self.negative != rhs.negative {
+            return self.negative;
+        }
+        if self.digits == "0" {
+            return rhs.digits != "0";
+        }
+        if rhs.digits == "0" {
+            return false;
+        }
+        let a = self.digits.len() as i64 + self.power;
+        let b = rhs.digits.len() as i64 + rhs.power;
+        if a != b {
+            return if self.negative { a > b } else { a < b };
+        }
+        if self.negative {
+            self.digits > rhs.digits
+        } else {
+            self.digits < rhs.digits
+        }
+    }
+
+    pub(super) fn division_cost(&self, divisor: &Self) -> usize {
+        (self.digits.len() + (self.power - divisor.power).max(0).min(1024) as usize) * divisor.digits.len()
+    }
+
+    pub(super) fn multiple(&self, divisor: &Self) -> bool {
+        if self.digits == "0" {
+            return true;
+        }
+        let shift = self.power - divisor.power;
+        if shift < 0 {
+            return false;
+        }
+        if divisor.digits == "1" {
+            return true;
+        }
+        // Long division needs only the remainder. A 256-digit divisor has
+        // fewer than 1024 factors of 2 or 5. More powers of ten cannot help.
+        let den = divisor.digits.as_bytes();
+        let mut rem = Vec::new();
+        for digit in self.digits.bytes().chain(std::iter::repeat(b'0').take(shift.min(1024) as usize)) {
+            if digit != b'0' || !rem.is_empty() {
+                rem.push(digit);
+            }
+            while rem.len() > den.len() || (rem.len() == den.len() && rem.as_slice() >= den) {
+                let mut borrow = 0;
+                for i in 0..rem.len() {
+                    let j = rem.len() - 1 - i;
+                    let sub = if i < den.len() { den[den.len() - 1 - i] - b'0' } else { 0 };
+                    let value = 10 + rem[j] - b'0' - sub - borrow;
+                    rem[j] = b'0' + value % 10;
+                    borrow = if value < 10 { 1 } else { 0 };
+                }
+                while rem.first() == Some(&b'0') {
+                    rem.remove(0);
+                }
+            }
+        }
+        rem.is_empty()
+    }
+}

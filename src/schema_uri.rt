@@ -1,0 +1,145 @@
+//! Resolve resource identifiers and pointer fragments without opening a URI.
+#![dialect(Rust)]
+
+use crate::catalog::SchemaError;
+use crate::catalog::SchemaError::Invalid;
+
+fn scheme(s: &str) -> Option<&str> {
+    let (prefix, _) = s.split_once(':')?;
+    if !prefix.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    if prefix.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)) {
+        Some(prefix)
+    } else {
+        None
+    }
+}
+
+pub(super) fn absolute(s: &str) -> bool {
+    scheme(s).is_some() && !s.contains('#')
+}
+
+fn normalize(path: &str) -> String {
+    let mut segments = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "." => {}
+            ".." => {
+                segments.pop();
+            }
+            _ => segments.push(segment),
+        }
+    }
+    if path == "." || path == ".." || path.ends_with("/.") || path.ends_with("/..") {
+        segments.push("");
+    }
+    segments.join("/")
+}
+
+pub(super) fn resolve(base: &str, reference: &str) -> Result<String, SchemaError> {
+    if reference.len() > 2048 || reference.contains('#') || reference.bytes().any(|b| b <= 32 || b >= 127) {
+        return Err(Invalid("URI"));
+    }
+    let mut bytes = reference.bytes();
+    while let Some(c) = bytes.next() {
+        if c == b'%' {
+            for _ in 0..2 {
+                if !bytes.next().ok_or(Invalid("URI"))?.is_ascii_hexdigit() {
+                    return Err(Invalid("URI"));
+                }
+            }
+        } else if b"\\\"<>^`{|}".contains(&c) {
+            return Err(Invalid("URI"));
+        }
+    }
+    if reference.is_empty() {
+        return Ok(base.to_string());
+    }
+    let base = base.split('?').next().unwrap();
+    if reference.starts_with('?') {
+        return Ok(format!("{}{}", base, reference));
+    }
+    let (path, query) = match reference.split_once('?') {
+        Some((path, q)) => (path, format!("?{}", q)),
+        None => (reference, String::new()),
+    };
+    let mut origin = String::new();
+    let mut directory = "";
+    let mut relative = path;
+    if let Some(prefix) = scheme(path) {
+        let rest = &path[prefix.len() + 1..];
+        if !rest.starts_with("//") {
+            return Ok(reference.to_string());
+        }
+        origin = format!("{}:", prefix);
+        relative = rest;
+    } else if let Some(prefix) = scheme(base) {
+        origin = format!("{}:", prefix);
+        let rest = &base[prefix.len() + 1..];
+        if !relative.starts_with("//") {
+            let authority = rest.strip_prefix("//").ok_or(Invalid("base URI"))?;
+            let (host, tail) = authority.split_once('/').unwrap_or((authority, ""));
+            origin = format!("{}//{}/", origin, host);
+            directory = tail;
+        }
+    } else {
+        directory = base;
+    }
+    if let Some(authority) = relative.strip_prefix("//") {
+        if let Some((host, tail)) = authority.split_once('/') {
+            origin = format!("{}//{}/", origin, host);
+            relative = tail;
+        } else {
+            return Ok(format!("{}{}{}", origin, relative, query));
+        }
+    } else if let Some(path) = relative.strip_prefix('/') {
+        relative = path;
+        directory = "";
+        if origin.is_empty() {
+            origin.push('/');
+        }
+    }
+    let joined = match directory.rsplit_once('/') {
+        Some((parent, _)) => format!("{}/{}", parent, relative),
+        None => relative.to_string(),
+    };
+    let uri = format!("{}{}{}", origin, normalize(&joined), query);
+    if uri.len() > 2048 {
+        return Err(SchemaError::Limit);
+    }
+    Ok(uri)
+}
+
+pub(super) fn token(name: &str) -> String {
+    name.replace('~', "~0").replace('/', "~1")
+}
+
+pub(super) fn anchor(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || "-._".contains(c))
+}
+
+pub(super) fn fragment(s: &str) -> Result<String, SchemaError> {
+    let mut out = Vec::new();
+    let mut bytes = s.bytes();
+    while let Some(c) = bytes.next() {
+        if c == b'%' {
+            let mut n = 0;
+            for _ in 0..2 {
+                let b = bytes.next().ok_or(Invalid("fragment"))?;
+                let x = match b {
+                    b'0'..=b'9' => b - b'0',
+                    b'a'..=b'f' => b - b'a' + 10,
+                    b'A'..=b'F' => b - b'A' + 10,
+                    _ => return Err(Invalid("fragment")),
+                };
+                n = n * 16 + x;
+            }
+            out.push(n);
+        } else {
+            out.push(c);
+        }
+    }
+    String::from_utf8(out).map_err(|_| Invalid("fragment"))
+}

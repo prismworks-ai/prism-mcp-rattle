@@ -1,0 +1,214 @@
+//! Reusable Draft 2020-12 contracts with closed, in-memory reference resolution.
+#![dialect(Rust)]
+
+use crate::catalog::{Record, Scalar, SchemaError};
+use crate::json::{self, Value};
+use crate::schema_rules::{self, Program};
+
+/// A compiled schema. Each validation has its own annotation and work budgets.
+pub struct Schema {
+    program: Program,
+}
+
+pub(super) type Plan = Schema;
+
+fn parse(raw: &str) -> Result<Value<'_>, SchemaError> {
+    json::decode(raw).map_err(|e| match e.problem {
+        json::Problem::Size | json::Problem::Depth | json::Problem::Tokens | json::Problem::NumberLength => {
+            SchemaError::Limit
+        }
+        _ => SchemaError::Invalid("JSON"),
+    })
+}
+
+fn build(source: &str, resources: &str, object: bool, input: bool) -> Result<Schema, SchemaError> {
+    if source.len() > 16384 || resources.len() > 65536 {
+        return Err(SchemaError::Limit);
+    }
+    let root = parse(source)?;
+    if object && !matches!(root, Value::Object(_)) {
+        return Err(SchemaError::Invalid("object"));
+    }
+    if input && root.text("type") != Some("object") {
+        return Err(SchemaError::Invalid("type"));
+    }
+    Ok(Schema { program: schema_rules::build(&root, &parse(resources)?)? })
+}
+
+pub(super) fn compile(source: &str) -> Result<Plan, SchemaError> {
+    build(source, "{}", true, true)
+}
+
+pub(super) fn compile_output(source: &str) -> Result<Plan, SchemaError> {
+    build(source, "{}", true, false)
+}
+
+impl Schema {
+    /// Compile a self-contained schema for repeated validation.
+    ///
+    /// # Arguments
+    /// An object or boolean schema in UTF-8 JSON.
+    ///
+    /// # Returns
+    /// An immutable plan with all references linked.
+    ///
+    /// # Errors
+    /// Invalid JSON or constraints, unsupported features, unresolved references or limits.
+    ///
+    /// # MCP
+    /// Tool arguments additionally require an explicit object type.
+    ///
+    /// # Verification
+    /// Exercised by the schema and contract tests.
+    ///
+    /// # Example
+    /// let schema = Schema::compile(r#"{"multipleOf":0.01}"#).unwrap();
+    pub fn compile(source: &str) -> Result<Self, SchemaError> {
+        Self::with_resources(source, "{}")
+    }
+
+    /// Compile with explicit local resources.
+    ///
+    /// # Arguments
+    /// Schema JSON and a JSON object mapping absolute URI strings to schemas.
+    ///
+    /// # Returns
+    /// A linked plan without filesystem or network access.
+    ///
+    /// # Errors
+    /// As for compile, including duplicate resource and anchor identities.
+    ///
+    /// # MCP
+    /// Use bundled resources only from a trusted source.
+    ///
+    /// # Verification
+    /// Exercised by the offline reference tests.
+    ///
+    /// # Example
+    /// let local = Schema::with_resources(r#"{"$ref":"urn:price"}"#, r#"{"urn:price":{"minimum":0}}"#).unwrap();
+    pub fn with_resources(source: &str, resources: &str) -> Result<Self, SchemaError> {
+        build(source, resources, false, false)
+    }
+
+    /// Check one complete JSON value.
+    ///
+    /// # Arguments
+    /// A UTF-8 JSON instance.
+    ///
+    /// # Returns
+    /// True for a match or false for an ordinary assertion failure.
+    ///
+    /// # Errors
+    /// Malformed JSON and evaluation limits are errors, including under negation.
+    ///
+    /// # MCP
+    /// A match establishes data shape only. Authorize every invocation separately.
+    ///
+    /// # Verification
+    /// Compared with the pinned draft validation cases.
+    ///
+    /// # Example
+    /// assert_eq!(schema.validate_json("1.23"), Ok(true));
+    pub fn validate_json(&self, instance: &str) -> Result<bool, SchemaError> {
+        match self.program.check(&parse(instance)?) {
+            Ok(()) => Ok(true),
+            Err("limit") => Err(SchemaError::Limit),
+            Err(_) => Ok(false),
+        }
+    }
+
+    pub(super) fn validate(&self, record: &Record) -> Result<String, &'static str> {
+        let raw = encode(record)?;
+        self.program.check(&json::decode(&raw).map_err(|_| "record")?)?;
+        Ok(raw)
+    }
+
+    pub(super) fn check(&self, data: &Value<'_>) -> Result<(), &'static str> {
+        self.program.check(data)
+    }
+
+    pub(super) fn value(&self, data: &Value<'_>) -> Result<Scalar, &'static str> {
+        self.program.check(data)?;
+        Ok(typed(data))
+    }
+
+    pub(super) fn decode(&self, arguments: Option<&Value<'_>>) -> Result<Record, &'static str> {
+        let empty = Value::Object(Vec::new());
+        match self.value(arguments.unwrap_or(&empty))? {
+            Scalar::Object(fields) => Ok(fields),
+            _ => Err("object"),
+        }
+    }
+}
+
+pub(super) fn typed(data: &Value<'_>) -> Scalar {
+    match data {
+        Value::Text(s) => Scalar::Text(s.clone()),
+        Value::Number(raw) => match raw.parse::<i64>() {
+            Ok(n) => Scalar::Integer(n),
+            Err(_) => Scalar::Number(raw.to_string()),
+        },
+        Value::Null => Scalar::Null,
+        Value::Bool(b) => Scalar::Boolean(*b),
+        Value::Array(items) => Scalar::Array(items.iter().map(typed).collect()),
+        Value::Object(map) => Scalar::Object(map.iter().map(|(k, v)| (k.clone(), typed(v))).collect()),
+    }
+}
+
+fn quoted(s: &str, out: &mut String) -> Result<(), &'static str> {
+    if s.len() > crate::MAX_MESSAGE_BYTES {
+        return Err("size");
+    }
+    out.push_str(&Value::Text(s.to_string()).encode());
+    Ok(())
+}
+
+fn fields(record: &Record, out: &mut String, depth: usize) -> Result<(), &'static str> {
+    out.push('{');
+    for (i, (name, value)) in record.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        quoted(name, out)?;
+        out.push(':');
+        write(value, out, depth + 1)?;
+    }
+    out.push('}');
+    Ok(())
+}
+
+fn write(value: &Scalar, out: &mut String, depth: usize) -> Result<(), &'static str> {
+    if depth > 64 || out.len() > crate::MAX_MESSAGE_BYTES {
+        return Err("size");
+    }
+    match value {
+        Scalar::Null => out.push_str("null"),
+        Scalar::Boolean(b) => out.push_str(if *b { "true" } else { "false" }),
+        Scalar::Integer(n) => out.push_str(&n.to_string()),
+        Scalar::Number(raw) => {
+            if !matches!(json::decode(raw),Ok(Value::Number(n)) if n == raw) {
+                return Err("number");
+            }
+            out.push_str(raw);
+        }
+        Scalar::Text(s) => quoted(s, out)?,
+        Scalar::Object(record) => fields(record, out, depth)?,
+        Scalar::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write(item, out, depth + 1)?;
+            }
+            out.push(']');
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn encode(record: &Record) -> Result<String, &'static str> {
+    let mut out = String::new();
+    fields(record, &mut out, 0)?;
+    Ok(out)
+}

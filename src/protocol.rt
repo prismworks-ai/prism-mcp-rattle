@@ -1,0 +1,172 @@
+//! Server-side wire checks for synchronous methods. No dispatch or policy effects.
+#![dialect(Rust)]
+
+use crate::envelope::{classify, Kind};
+use crate::json::Value;
+use crate::metadata::{self, Metadata};
+use crate::wire::{self, Method};
+
+#[derive(Clone, Copy)]
+pub(super) enum Id<'a> {
+    Text(&'a str),
+    Integer(&'a str),
+}
+
+impl<'a> Id<'a> {
+    // The JSON parser has already checked number grammar and bounded token size.
+    pub(super) fn parse(value: &'a Value<'a>) -> Option<Self> {
+        match value {
+            Value::Text(s) => Some(Self::Text(s.as_str())),
+            Value::Number(n) if !n.contains('.') && !n.contains('e') && !n.contains('E') =>
+                Some(Self::Integer(*n)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn matches(self, other: Id<'a>) -> bool {
+        match (self, other) {
+            (Self::Integer(a), Self::Integer(b)) =>
+                a == b || (a == "-0" && b == "0") || (a == "0" && b == "-0"),
+            (Self::Text(a), Self::Text(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    pub(super) fn value(self) -> Value<'a> {
+        match self {
+            Self::Text(s) => Value::Text(s.to_string()),
+            Self::Integer(token) => Value::Number(token),
+        }
+    }
+}
+
+pub(super) struct Request<'a> {
+    pub(super) id: Id<'a>,
+    pub(super) method: Method,
+    pub(super) params: &'a Value<'a>,
+    pub(super) meta: Metadata<'a>,
+}
+
+#[derive(Clone, Copy)]
+enum Code { Parse, Invalid, Unknown, Params, Unsupported }
+
+#[derive(Clone, Copy)]
+pub(super) struct Fault {
+    pub(super) rule: &'static str,
+    pub(super) path: &'static str,
+    code: Code,
+}
+
+impl Fault {
+    pub(super) fn parse() -> Self {
+        Self { rule: "json", path: "", code: Code::Parse }
+    }
+
+    pub(super) fn params(rule: &'static str, path: &'static str) -> Self {
+        Self { rule, path, code: Code::Params }
+    }
+
+    pub(super) fn unsupported() -> Self {
+        Self { rule: "unsupported_version", path: "/params/_meta/io.modelcontextprotocol~1protocolVersion",
+            code: Code::Unsupported }
+    }
+
+    // Only the assigned protocol fields can reflect peer content. Diagnostics
+    // never interpolate the peer's values or include raw parser errors.
+    pub(super) fn reply(self, value: Option<&Value<'_>>) -> Option<String> {
+        let (number, message) = match self.code {
+            Code::Parse => ("-32700", "Parse error"),
+            Code::Invalid => ("-32600", "Invalid request"),
+            Code::Unknown => ("-32601", "Method not found"),
+            Code::Params => ("-32602", "Invalid params"),
+            Code::Unsupported => ("-32022", "Unsupported protocol version."),
+        };
+        let mut fields = vec![("jsonrpc".to_string(), Value::Text("2.0".to_string()))];
+        if let Some(id) = value.and_then(|v| v.get("id")).and_then(Id::parse) {
+            fields.push(("id".to_string(), id.value()));
+        }
+        let mut error = vec![
+            ("code".to_string(), Value::Number(number)),
+            ("message".to_string(), Value::Text(message.to_string())),
+        ];
+        if matches!(self.code, Code::Unsupported) {
+            let requested = value?.get("params")?.get("_meta")?.text(metadata::VERSION)?;
+            let data = Value::Object(vec![
+                ("requested".to_string(), Value::Text(requested.to_string())),
+                ("supported".to_string(), Value::Array(vec![Value::Text(wire::REVISION.to_string())])),
+            ]);
+            error.push(("data".to_string(), data));
+        }
+        fields.push(("error".to_string(), Value::Object(error)));
+        let encoded = Value::Object(fields).encode();
+        if encoded.len() > crate::MAX_MESSAGE_BYTES { return None; }
+        Some(encoded)
+    }
+}
+
+pub(super) enum Inbound<'a> {
+    Request(Request<'a>),
+    Silent(&'static str),
+    Reject(Fault),
+}
+
+fn prepare<'a>(value: &'a Value<'a>) -> Result<Request<'a>, Fault> {
+    let invalid = Fault { rule: "request_id", path: "/id", code: Code::Invalid };
+    let id = value.get("id").and_then(Id::parse).ok_or(invalid)?;
+    let params = value.get("params").ok_or(Fault::params("params", "/params"))?;
+    let meta = metadata::request(params)?;
+    let descriptor = wire::describe(value.text("method").unwrap_or("")).ok_or(
+        Fault { rule: "method", path: "/method", code: Code::Unknown })?;
+    if matches!(descriptor.method, Method::ListTools | Method::ListResources | Method::ListResourceTemplates | Method::ListPrompts)
+        && matches!(params, Value::Object(fields) if fields.iter().any(|(key,_)| !matches!(key.as_str(), "_meta" | "cursor"))) {
+        return Err(Fault::params("list_params", "/params"));
+    }
+    if matches!(descriptor.method, Method::Discover) && (params.get("cursor").is_some() || params.get("requestState").is_some() || params.get("inputResponses").is_some()) {
+        return Err(Fault::params("discover_params", "/params"));
+    }
+    if params.get("inputResponses").is_some() || params.get("requestState").is_some() {
+        if !matches!(descriptor.method, Method::CallTool | Method::ReadResource | Method::GetPrompt)
+            || !params.optional_text("requestState") || !params.optional_object("inputResponses") {
+            return Err(Fault::params("continuation_params", "/params"));
+        }
+    }
+    match descriptor.method {
+        Method::SubscriptionsListen => {
+            if params.get("notifications").and_then(crate::streams::parse).is_none() {
+                return Err(Fault::params("subscription_filter", "/params/notifications"));
+            }
+        }
+        Method::Discover => {}
+        Method::ListTools => {
+            if !params.optional_text("cursor") { return Err(Fault::params("cursor", "/params/cursor")); }
+        }
+        Method::CallTool => {
+            if params.text("name").is_none() { return Err(Fault::params("tool_name", "/params/name")); }
+            if !params.optional_object("arguments") {
+                return Err(Fault::params("arguments", "/params/arguments"));
+            }
+        }
+        _ => {
+            crate::primitive_wire::operation(&descriptor.method,params)
+                .map_err(|_|Fault::params("primitive_params","/params"))?;
+        }
+    }
+    Ok(Request { id, method: descriptor.method, params, meta })
+}
+
+pub(super) fn receive<'a>(value: &'a Value<'a>) -> Inbound<'a> {
+    // Do not turn a malformed notification or a peer response into an error loop.
+    if value.get("method").is_none() && (value.get("error").is_some() || value.get("result").is_some()) {
+        return Inbound::Silent("peer_response");
+    }
+    if value.text("method").is_some() && value.get("id").is_none() {
+        return Inbound::Silent("notification");
+    }
+    if classify(value) != Kind::Request {
+        return Inbound::Reject(Fault { rule: "envelope", path: "", code: Code::Invalid });
+    }
+    match prepare(value) {
+        Ok(request) => Inbound::Request(request),
+        Err(fault) => Inbound::Reject(fault),
+    }
+}

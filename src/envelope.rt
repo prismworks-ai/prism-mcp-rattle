@@ -1,0 +1,40 @@
+//! Classify the decoded message before interpreting method or result payloads.
+#![dialect(Rust)]
+
+use crate::json::Value;
+
+#[derive(Debug, PartialEq)]
+pub(super) enum Kind {
+    Request,
+    Notification,
+    Result,
+    Error,
+    Invalid,
+    Batch,
+}
+
+// This step only recognizes the envelope. Numeric ID policy, correlation,
+// capability checks and method-specific validation belong to later stages.
+pub(super) fn classify(value: &Value<'_>) -> Kind {
+    use Kind::*;
+    if matches!(value, Value::Array(_)) { return Batch; }
+    if !matches!(value.get("jsonrpc"), Some(Value::Text(s)) if s.as_str() == "2.0") {
+        return Invalid;
+    }
+    let id = value.get("id");
+    if !matches!(id, None | Some(Value::Text(_) | Value::Number(_))) { return Invalid; }
+    let params = value.get("params");
+    match (value.get("method"), value.get("result"), value.get("error")) {
+        (Some(Value::Text(_)), None, None) => {
+            if !matches!(params, None | Some(Value::Object(_))) { return Invalid; }
+            if id.is_some() { Request } else { Notification }
+        }
+        (None, Some(Value::Object(_)), None) if id.is_some() && params.is_none() => Result,
+        (None, None, Some(err)) if params.is_none() => {
+            let Some(Value::Number(code)) = err.get("code") else { return Invalid; };
+            if code.contains('.') || code.contains('e') || code.contains('E') { return Invalid; }
+            if matches!(err.get("message"), Some(Value::Text(_))) { Error } else { Invalid }
+        }
+        _ => Invalid,
+    }
+}

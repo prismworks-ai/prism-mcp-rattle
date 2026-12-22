@@ -1,0 +1,198 @@
+//! Subscription correlation and per-delivery authorization. No durable state.
+#![dialect(Rust)]
+
+use crate::catalog::Context;
+use crate::client::{Error, Reply};
+use crate::interactions::{only, quote, Broadcast, Change};
+use crate::json::Value;
+use crate::protocol::Id;
+use crate::{replies, template};
+
+const KEY: &str = "io.modelcontextprotocol/subscriptionId";
+const ACK: &str = "notifications/subscriptions/acknowledged";
+const LISTS: [(&str, Change); 3] = [
+    ("toolsListChanged", Change::Tools),
+    ("promptsListChanged", Change::Prompts),
+    ("resourcesListChanged", Change::Resources),
+];
+
+pub(super) fn parse(value: &Value<'_>) -> Option<Vec<Change>> {
+    if !matches!(value, Value::Object(_)) {
+        return None;
+    }
+    let mut out = Vec::new();
+    for (name, change) in LISTS {
+        match value.get(name) {
+            Some(Value::Bool(true)) => out.push(change),
+            Some(Value::Bool(false)) | None => {}
+            _ => return None,
+        }
+    }
+    if let Some(items) = value.get("resourceSubscriptions") {
+        let Value::Array(uris) = items else {
+            return None;
+        };
+        if uris.len() > 32 {
+            return None;
+        }
+        for uri in uris {
+            let Value::Text(uri) = uri else {
+                return None;
+            };
+            if !template::uri(uri) {
+                return None;
+            }
+            let key = Change::Resource(uri.clone());
+            if out.contains(&key) {
+                return None;
+            }
+            out.push(key);
+        }
+    }
+    Some(out)
+}
+
+pub(super) fn filter(items: &[Change]) -> Option<String> {
+    if items.len() > 35 {
+        return None;
+    }
+    let mut fields = Vec::new();
+    for (name, change) in LISTS {
+        if items.contains(&change) {
+            fields.push(format!("{}:true", quote(name)));
+        }
+    }
+    let mut uris = Vec::new();
+    for (i, key) in items.iter().enumerate() {
+        if items[..i].contains(key) {
+            return None;
+        }
+        if let Change::Resource(uri) = key {
+            if !template::uri(uri) || uris.len() >= 32 {
+                return None;
+            }
+            uris.push(quote(uri));
+        }
+    }
+    if !uris.is_empty() {
+        fields.push(format!(r#""resourceSubscriptions":[{}]"#, uris.join(",")));
+    }
+    Some(format!("{{{}}}", fields.join(",")))
+}
+
+fn meta(id: &str) -> String {
+    format!(r#""_meta":{{"{}":{}}}"#, KEY, id)
+}
+fn notification(id: &str, method: &str, fields: &str) -> String {
+    format!(r#"{{"jsonrpc":"2.0","method":"{}","params":{{{}{}}}}}"#, method, meta(id), fields)
+}
+fn terminal(id: &str) -> String {
+    format!(r#"{{"jsonrpc":"2.0","id":{},"result":{{"resultType":"complete",{}}}}}"#, id, meta(id))
+}
+pub(super) fn subscription<'a>(v: &'a Value<'a>) -> Option<Id<'a>> {
+    Id::parse(v.get("_meta")?.get(KEY)?)
+}
+
+pub(super) type Policy = fn(&Context, &Change) -> bool;
+pub(super) type Source = fn() -> Option<Broadcast>;
+
+pub(super) struct Streams {
+    pub(super) policy: Option<Policy>,
+    pub(super) source: Option<Source>,
+    listeners: Vec<(String, Vec<Change>)>,
+}
+
+impl Streams {
+    pub(super) fn new() -> Self {
+        Self { policy: None, source: None, listeners: Vec::new() }
+    }
+    pub(super) fn active(&self) -> bool {
+        !self.listeners.is_empty()
+    }
+    pub(super) fn contains(&self, id: &str) -> bool {
+        self.listeners.iter().any(|(s, _)| crate::server::same(s, id))
+    }
+    pub(super) fn cancel(&mut self, id: &str) {
+        self.listeners.retain(|(s, _)| !crate::server::same(s, id));
+    }
+    pub(super) fn clear(&mut self) {
+        self.listeners.clear();
+    }
+    pub(super) fn end(&mut self) -> Vec<String> {
+        self.listeners.drain(..).map(|(id, _)| terminal(&id)).collect()
+    }
+
+    pub(super) fn listen(
+        &mut self,
+        id: &str,
+        requested: Vec<Change>,
+        allowed: impl Fn(&Change) -> bool,
+    ) -> String {
+        if self.listeners.len() >= 8 || id.len() > 1024 {
+            return replies::fault(id, -32000, "Subscription limit.");
+        }
+        let accepted: Vec<_> = requested.into_iter().filter(allowed).collect();
+        let fields = format!(r#","notifications":{}"#, filter(&accepted).unwrap());
+        self.listeners.push((id.to_string(), accepted));
+        notification(id, ACK, &fields)
+    }
+
+    pub(super) fn publish(&mut self, key: &Change, allowed: bool) -> Vec<String> {
+        let (method, fields) = match key {
+            Change::Tools => ("notifications/tools/list_changed", String::new()),
+            Change::Prompts => ("notifications/prompts/list_changed", String::new()),
+            Change::Resources => ("notifications/resources/list_changed", String::new()),
+            Change::Resource(uri) => ("notifications/resources/updated", format!(r#","uri":{}"#, quote(uri))),
+        };
+        let mut frames = Vec::new();
+        self.listeners.retain(|(id, items)| {
+            if !items.contains(key) {
+                return true;
+            }
+            if allowed {
+                frames.push(notification(id, method, &fields));
+            } else {
+                frames.push(terminal(id));
+            }
+            allowed
+        });
+        frames
+    }
+}
+
+pub(super) struct Listener {
+    pub(super) requested: Vec<Change>,
+    pub(super) accepted: Option<Vec<Change>>,
+}
+impl Listener {
+    pub(super) fn event(&mut self, method: &str, params: &Value<'_>) -> Result<Reply, Error> {
+        if method == ACK && self.accepted.is_none() {
+            let raw = params.get("notifications").ok_or(Error::Malformed)?;
+            if !only(
+                raw,
+                &["toolsListChanged", "resourcesListChanged", "promptsListChanged", "resourceSubscriptions"],
+            ) {
+                return Err(Error::Malformed);
+            }
+            let accepted = parse(raw).ok_or(Error::Malformed)?;
+            if accepted.iter().any(|item| !self.requested.contains(item)) {
+                return Err(Error::Malformed);
+            }
+            self.accepted = Some(accepted.clone());
+            return Ok(Reply::Listening(accepted));
+        }
+        let item = match method {
+            "notifications/tools/list_changed" => Change::Tools,
+            "notifications/resources/list_changed" => Change::Resources,
+            "notifications/prompts/list_changed" => Change::Prompts,
+            "notifications/resources/updated" => {
+                Change::Resource(params.text("uri").ok_or(Error::Malformed)?.to_string())
+            }
+            _ => return Err(Error::Malformed),
+        };
+        if !self.accepted.as_ref().is_some_and(|set| set.contains(&item)) {
+            return Err(Error::Malformed);
+        }
+        Ok(Reply::Changed(item))
+    }
+}

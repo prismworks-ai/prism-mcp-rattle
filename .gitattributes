@@ -1,0 +1,3 @@
+# Preserve byte-stable schema pins, generated artifacts and proof inputs.
+* text=auto eol=lf
+docs/schema/schema.ts -text

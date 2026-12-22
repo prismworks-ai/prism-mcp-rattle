@@ -1,0 +1,415 @@
+//! Synthetic service, client tutorial and negative cases. No URI access.
+#![dialect(Rust)]
+
+use crate::catalog::{Context, Record, Scalar};
+use crate::client::{Client, Error, Reply};
+use crate::primitives::{self, *};
+use crate::server::{Driver, Server, View};
+use crate::{json, primitive_wire as wire};
+
+const PATTERN: &str = "stock://items/{sku}";
+const GUIDE: &str = "stock://guide";
+const ITEM: &str = "stock://items/A17";
+
+pub(super) fn settings() -> Server {
+    Server {
+        name: "demo",
+        version: "1",
+        tenant: 5,
+        subject: 42,
+        timeout_ms: 5000,
+        visible: |_, _| Some(View { description: "Synthetic stock", correction: "Check SKU." }),
+    }
+}
+
+pub(super) fn resource(uri: &str) -> Resource {
+    Resource { uri: uri.to_string(), name: "Stock".to_string(), attributes: vec![] }
+}
+
+fn arguments(value: &str) -> Arguments {
+    vec![("sku".to_string(), value.to_string())]
+}
+
+pub(super) fn prompt() -> Prompt {
+    Prompt {
+        name: "lookup".to_string(),
+        attributes: vec![],
+        arguments: vec![Argument { name: "sku".to_string(), required: true, attributes: vec![] }],
+    }
+}
+
+pub(super) fn service() -> Service {
+    let resources = vec![resource(GUIDE), resource("stock://hidden")];
+    let templates = vec![resource(PATTERN)];
+    let prompts = vec![prompt()];
+    let service = Service::new(resources, templates, prompts, true, authorize, handle).unwrap();
+    service
+}
+
+pub(super) fn peer_service() -> Service {
+    let mut profile = service();
+    profile.handle = |ctx, op| {
+        let kind = match op {
+            Operation::Read(_) => "read",
+            Operation::Get(_, _) => "prompt",
+            Operation::Complete(_, _, _, _) => "completion",
+            _ => panic!("unexpected handler"),
+        };
+        eprintln!("primitive {}", kind);
+        handle(ctx, op)
+    };
+    profile
+}
+
+fn authorize(ctx: &Context, op: &Operation, target: &str) -> Option<u64> {
+    if ctx.tenant != 5 || ctx.subject != 42 {
+        return None;
+    }
+    let allowed = match op {
+        Operation::Resources => target == GUIDE,
+        Operation::Templates => target == PATTERN,
+        Operation::Prompts => target == "lookup",
+        Operation::Read(uri) => (target == GUIDE && uri == GUIDE) || (target == PATTERN && uri == ITEM),
+        Operation::Get(_, args) => target == "lookup" && *args == arguments("A17"),
+        Operation::Complete(_, key, prefix, context) => {
+            (target == "lookup" || target == PATTERN) && key == "sku" && prefix == "A" && context.is_empty()
+        }
+    };
+    if allowed {
+        Some(ctx.deadline)
+    } else {
+        None
+    }
+}
+
+fn content(payload: Content) -> Block {
+    Block { content: payload, attributes: vec![] }
+}
+
+fn guide() -> Contents {
+    Contents { uri: GUIDE.to_string(), body: Body::Text("Stock guide".to_string()), attributes: vec![] }
+}
+
+fn blocks() -> Vec<Block> {
+    vec![
+        content(Content::Text("Lookup A17".to_string())),
+        content(Content::Link(resource(GUIDE))),
+        content(Content::Embedded(guide())),
+        content(Content::Image("image/png".to_string(), "AQ==".to_string())),
+        content(Content::Audio("audio/wav".to_string(), "Ag==".to_string())),
+    ]
+}
+
+pub(super) fn handle(ctx: &Context, op: &Operation) -> Result<Answer, ()> {
+    if ctx.cancelled() {
+        return Err(());
+    }
+    match op {
+        Operation::Read(uri) => {
+            assert!(uri == GUIDE || uri == ITEM);
+            let body = if uri == GUIDE {
+                guide()
+            } else {
+                Contents { uri: uri.clone(), body: Body::Blob("Bw==".to_string()), attributes: vec![] }
+            };
+            Ok(Answer::Read(vec![body]))
+        }
+        Operation::Get(_, args) => {
+            assert_eq!(args, &arguments("A17"));
+            Ok(Answer::Prompt(
+                None,
+                blocks().into_iter().map(|content| Message { role: Role::User, content }).collect(),
+            ))
+        }
+        Operation::Complete(_, key, prefix, _) => {
+            assert!(key == "sku" && prefix == "A");
+            Ok(Answer::Completion(vec!["A17".to_string()], Some(1), Some(false)))
+        }
+        _ => panic!("lists must not execute a handler"),
+    }
+}
+
+fn render(name: &str, _: &Record) -> Result<Vec<Block>, ()> {
+    assert_eq!(name, "stock.lookup");
+    Ok(blocks())
+}
+
+fn complete(reference: Reference) -> Operation {
+    Operation::Complete(reference, "sku".to_string(), "A".to_string(), vec![])
+}
+
+fn exchanges() -> Vec<(Operation, Option<Answer>)> {
+    let suggestions = Answer::Completion(vec!["A17".to_string()], Some(1), Some(false));
+    vec![
+        (Operation::Resources, Some(Answer::Resources(vec![resource(GUIDE)]))),
+        (Operation::Templates, Some(Answer::Templates(vec![resource(PATTERN)]))),
+        (Operation::Read(GUIDE.to_string()), Some(Answer::Read(vec![guide()]))),
+        (
+            Operation::Read(ITEM.to_string()),
+            Some(Answer::Read(vec![Contents {
+                uri: ITEM.to_string(),
+                body: Body::Blob("Bw==".to_string()),
+                attributes: vec![],
+            }])),
+        ),
+        (Operation::Read("stock://items/B42".to_string()), None),
+        (Operation::Prompts, Some(Answer::Prompts(vec![prompt()]))),
+        (
+            Operation::Get("lookup".to_string(), arguments("A17")),
+            Some(Answer::Prompt(
+                None,
+                blocks().into_iter().map(|content| Message { role: Role::User, content }).collect(),
+            )),
+        ),
+        (Operation::Get("lookup".to_string(), vec![]), None),
+        (complete(Reference::Prompt("lookup".to_string())), Some(suggestions.clone())),
+        (complete(Reference::Resource(PATTERN.to_string())), Some(suggestions)),
+        (complete(Reference::Prompt("hidden".to_string())), None),
+    ]
+}
+
+fn expect(result: Result<Reply, Error>, expected: Option<Answer>) {
+    if let Some(answer) = expected {
+        let Ok(Reply::Answer(value)) = result else {
+            panic!("missing primitive result");
+        };
+        assert_eq!(value, answer);
+    } else {
+        assert!(matches!(result, Err(Error::Protocol(-32602))));
+    }
+}
+
+pub(super) fn peer(client: &mut Client) {
+    for (op, expected) in exchanges() {
+        let id = client.request(&op, 15000).unwrap();
+        let event = client.next_event().unwrap().unwrap();
+        assert_eq!(event.id, id);
+        expect(event.result, expected);
+    }
+}
+
+fn roundtrip(driver: &mut Driver<'_>, client: &mut Client) -> String {
+    let frame = client.take_frame().unwrap();
+    driver.receive(&frame).unwrap().or_else(|| driver.step().unwrap()).unwrap()
+}
+
+fn routes() {
+    let args = arguments("A17");
+    let uri = primitives::expand("stock://items/{sku}", &args).unwrap();
+    assert_eq!(primitives::bindings("stock://items/{sku}", &uri).unwrap(), args);
+    let params = vec![("sku".to_string(), "A/猫".to_string()), ("lang".to_string(), "en us".to_string())];
+    let template = "stock://items/{sku}{?lang}";
+    let uri = expand(template, &params).unwrap();
+    assert_eq!(uri, "stock://items/A%2F%E7%8C%AB?lang=en%20us");
+    assert_eq!(bindings(template, &uri).unwrap(), params);
+    assert_eq!(expand("stock://items/{+sku}", &params).unwrap(), "stock://items/A/%E7%8C%AB");
+    assert_eq!(expand("stock://items{/sku:2}", &params).unwrap(), "stock://items/A%2F");
+    for invalid in
+        ["stock://items/A/B", "stock://items/%41", "stock://items/%ff", "stock://items/%ZZ", "other://items/A17"]
+    {
+        assert!(bindings(PATTERN, invalid).is_err());
+    }
+    for bad in ["missing", "stock://items/{", "stock://items/{x:0}", "stock://items/{bad name}"] {
+        assert!(expand(bad, &args).is_err());
+    }
+    assert!(
+        Service::new(vec![resource(GUIDE), resource(GUIDE)], vec![], vec![], false, authorize, handle).is_err()
+    );
+    assert!(
+        Service::new(vec![], vec![resource("stock://items/{+sku}")], vec![], false, authorize, handle).is_err()
+    );
+}
+
+fn invalid_outputs() {
+    for raw in [
+        r#"{"type":"image","data":"A===","mimeType":"image/png"}"#,
+        r#"{"type":"audio","data":"AB==","mimeType":"audio/wav"}"#,
+        r#"{"type":"image","data":"AQ==","mimeType":"audio/wav"}"#,
+        r#"{"type":"resource","resource":{"uri":"stock://a","text":"x","blob":"AQ=="}}"#,
+        r#"{"type":"resource_link","name":"x","uri":"not a URI"}"#,
+        r#"{"type":"text","text":"x","annotations":{"priority":1.1}}"#,
+        r#"{"type":"text","text":"x","annotations":{"audience":["admin"]}}"#,
+        r#"{"type":"other"}"#,
+    ] {
+        let body = format!(r#"{{"content":[{}]}}"#, raw);
+        assert!(wire::blocks(&json::decode(&body).unwrap()).is_err());
+    }
+    let op = complete(Reference::Prompt("lookup".to_string()));
+    assert!(wire::encode(&op, &Answer::Completion(vec!["a".to_string(); 101], None, None)).is_err());
+    assert!(wire::encode(&op, &Answer::Completion(vec!["x".to_string()], Some(0), None)).is_err());
+    assert!(wire::encode(&op, &Answer::Prompts(vec![])).is_err());
+    assert!(wire::encode(&Operation::Read(ITEM.to_string()), &Answer::Read(vec![guide()])).is_err());
+    let mut annotated = content(Content::Text("x".to_string()));
+    annotated.attributes.push((
+        "annotations".to_string(),
+        Scalar::Object(vec![("priority".to_string(), Scalar::Number("0.5".to_string()))]),
+    ));
+    let encoded = wire::encode_blocks(&[annotated.clone()]).unwrap();
+    let raw = format!("{{{}}}", encoded);
+    assert_eq!(wire::blocks(&json::decode(&raw).unwrap()).unwrap(), vec![annotated]);
+}
+
+fn failures() {
+    let mut client = Client::new();
+    let mut duplicate = arguments("a");
+    duplicate.extend(arguments("b"));
+    assert!(client.request(&Operation::Get("lookup".to_string(), duplicate), 5000).is_err());
+    assert!(client.request(&Operation::Read("bad URI".to_string()), 5000).is_err());
+    assert!(client.take_frame().is_none());
+    let bad =
+        Service::new(vec![resource(GUIDE)], vec![], vec![], false, authorize, |_, _| Ok(Answer::Prompts(vec![])))
+            .unwrap();
+    let mut driver = Driver::with_service(None, settings(), &bad).unwrap();
+    client.request(&Operation::Read(GUIDE.to_string()), 5000).unwrap();
+    let reply = roundtrip(&mut driver, &mut client);
+    assert!(matches!(client.receive(&reply).unwrap().unwrap().result, Err(Error::Protocol(-32603))));
+    client.request(&Operation::Prompts, 5000).unwrap();
+    let reply = roundtrip(&mut driver, &mut client);
+    assert!(matches!(client.receive(&reply).unwrap().unwrap().result, Err(Error::Protocol(-32601))));
+    let service = service();
+    let mut driver = Driver::with_service(None, settings(), &service).unwrap();
+    for op in [
+        Operation::Read("stock://hidden".to_string()),
+        Operation::Read("stock://unknown".to_string()),
+        Operation::Get("lookup".to_string(), arguments("private")),
+        Operation::Complete(
+            Reference::Prompt("lookup".to_string()),
+            "sku".to_string(),
+            "A".to_string(),
+            arguments("private"),
+        ),
+    ] {
+        client.request(&op, 5000).unwrap();
+        let frame = client.take_frame().unwrap();
+        let reply = driver.receive(&frame).unwrap().unwrap();
+        assert!(!reply.contains("private") && driver.idle());
+        expect(client.receive(&reply).unwrap().unwrap().result, None);
+    }
+    let id = client.request(&Operation::Read(GUIDE.to_string()), 5000).unwrap();
+    assert!(driver.receive(&client.take_frame().unwrap()).unwrap().is_none());
+    assert_eq!(client.cancel(id), Ok(true));
+    driver.receive(&client.take_frame().unwrap()).unwrap();
+    assert!(driver.idle());
+    client.request(&Operation::Read(GUIDE.to_string()), 5000).unwrap();
+    let reply = roundtrip(&mut driver, &mut client).replace(GUIDE, ITEM);
+    assert!(matches!(client.receive(&reply).unwrap().unwrap().result, Err(Error::Malformed)));
+}
+
+fn admission_checks() {
+    // Even a permissive policy cannot redirect a read across overlapping routes.
+    let overlap = Service::new(
+        vec![],
+        vec![resource(PATTERN), resource("stock://items/{id}")],
+        vec![],
+        true,
+        |ctx, _, _| Some(ctx.deadline),
+        |_, _| panic!("ambiguous route"),
+    )
+    .unwrap();
+    let mut driver = Driver::with_service(None, settings(), &overlap).unwrap();
+    let mut client = Client::new();
+    client.request(&Operation::Read(ITEM.to_string()), 5000).unwrap();
+    let reply = roundtrip(&mut driver, &mut client);
+    expect(client.receive(&reply).unwrap().unwrap().result, None);
+    let expired = Service::new(
+        vec![resource(GUIDE)],
+        vec![],
+        vec![],
+        false,
+        |_, _, _| Some(4),
+        |_, _| panic!("expired grant"),
+    )
+    .unwrap();
+    let admitted = expired.prepare(Context::new(1, 1, 1, 10), Operation::Read(GUIDE.to_string()), 2).unwrap();
+    assert!(matches!(admitted.invoke(4), Err(crate::catalog::Error::Stale)));
+    let denied = Service::new(
+        vec![resource(GUIDE)],
+        vec![resource(PATTERN)],
+        vec![prompt()],
+        true,
+        |_, _, _| None,
+        |_, _| panic!("policy denied"),
+    )
+    .unwrap();
+    let mut driver = Driver::with_service(None, settings(), &denied).unwrap();
+    for (op, answer) in [
+        (Operation::Resources, Answer::Resources(vec![])),
+        (Operation::Templates, Answer::Templates(vec![])),
+        (Operation::Prompts, Answer::Prompts(vec![])),
+    ] {
+        client.request(&op, 5000).unwrap();
+        let reply = roundtrip(&mut driver, &mut client);
+        expect(client.receive(&reply).unwrap().unwrap().result, Some(answer));
+        client.request(&op, 5000).unwrap();
+        let frame = client.take_frame().unwrap().replace(r#""_meta":"#, r#""cursor":"stale","_meta":"#);
+        let reply = driver.receive(&frame).unwrap().unwrap();
+        expect(client.receive(&reply).unwrap().unwrap().result, None);
+    }
+    let complete = Operation::Complete(
+        Reference::Resource(PATTERN.to_string()),
+        "sku".to_string(),
+        "A".to_string(),
+        vec![("region".to_string(), "us".to_string())],
+    );
+    let (label, json) = wire::request(&complete).unwrap();
+    let raw = format!("{{{}}}", &json[1..]);
+    let operation =
+        wire::operation(&crate::wire::describe(label).unwrap().method, &json::decode(&raw).unwrap()).unwrap();
+    assert_eq!(operation, complete);
+    for (op, body) in [
+        (Operation::Resources, r#"{"resources":[{"name":"a","uri":"stock://a"},{"name":"b","uri":"stock://a"}]}"#),
+        (Operation::Templates, r#"{"resourceTemplates":[{"name":"a","uriTemplate":"stock://a/{bad"}]}"#),
+        (Operation::Prompts, r#"{"prompts":[{"name":"p","arguments":[{"name":"a","required":"false"}]}]}"#),
+        (
+            Operation::Get("p".to_string(), vec![]),
+            r#"{"messages":[{"role":"system","content":{"type":"text","text":"x"}}]}"#,
+        ),
+        (complete, r#"{"completion":{"values":[17]}}"#),
+    ] {
+        assert!(wire::answer(&op, &json::decode(body).unwrap()).is_err());
+    }
+}
+
+pub(super) fn check() {
+    admission_checks();
+    routes();
+    invalid_outputs();
+    failures();
+    let service = service();
+    let mut driver = Driver::with_service(None, settings(), &service).unwrap();
+    let mut client = Client::new();
+    client.discover(5000).unwrap();
+    let reply = roundtrip(&mut driver, &mut client);
+    assert!(
+        matches!(client.receive(&reply).unwrap().unwrap().result,Ok(Reply::Capabilities(f)) if !f.tools && f.resources && f.prompts && f.completions)
+    );
+    let id = client.request(&Operation::Resources, 5000).unwrap();
+    let first = roundtrip(&mut driver, &mut client);
+    client.request(&Operation::Prompts, 5000).unwrap();
+    let second = roundtrip(&mut driver, &mut client);
+    assert!(matches!(client.receive(&second).unwrap().unwrap().result, Ok(Reply::Answer(Answer::Prompts(_)))));
+    assert_eq!(client.receive(&first).unwrap().unwrap().id, id);
+    for (op, expected) in exchanges() {
+        let id = client.request(&op, 5000).unwrap();
+        let reply = roundtrip(&mut driver, &mut client);
+        let event = client.receive(&reply).unwrap().unwrap();
+        assert_eq!(event.id, id);
+        expect(event.result, expected);
+    }
+    let catalog =
+        crate::catalog::freeze(1, vec![crate::catalog_demo::lookup()], |call| Some(call.context.deadline))
+            .unwrap();
+    let driver = Driver::new(&catalog, settings()).unwrap();
+    let mut driver = driver.with_content(render).unwrap();
+    let tool = crate::client::Contract::compile(
+        "stock.lookup",
+        crate::catalog_demo::INPUT,
+        Some(crate::catalog_demo::OUTPUT),
+    )
+    .unwrap();
+    client.call_json(&tool, r#"{"sku":"A17"}"#, 5000, false).unwrap();
+    let reply = roundtrip(&mut driver, &mut client);
+    assert!(
+        matches!(client.receive(&reply).unwrap().unwrap().result,Ok(Reply::Content(b,Some(Scalar::Object(_)))) if b==blocks())
+    );
+}

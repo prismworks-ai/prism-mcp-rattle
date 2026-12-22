@@ -1,0 +1,87 @@
+//! Bounded client-side stdio. The supervising host owns the OS processes.
+#![dialect(Rust)]
+
+use crate::client::Error;
+use crate::stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
+    Arc,
+};
+use std::time::{Duration, Instant};
+
+pub(super) struct Write {
+    pub(super) frame: String,
+    pub(super) guard: Option<(Arc<AtomicBool>, Arc<AtomicBool>, Instant, u64)>,
+}
+
+impl Write {
+    pub(super) fn begin(&self) -> bool {
+        if let Some((_, sent, _, _)) = &self.guard {
+            sent.store(true, Ordering::SeqCst);
+        }
+        self.live()
+    }
+
+    pub(super) fn live(&self) -> bool {
+        match &self.guard {
+            Some((active, _, start, deadline)) => {
+                active.load(Ordering::SeqCst) && start.elapsed().as_millis() < *deadline as u128
+            }
+            None => true,
+        }
+    }
+}
+
+pub(super) struct Pipes {
+    reads: Receiver<Result<(Instant, String), Error>>,
+    writes: SyncSender<Write>,
+    drained: Receiver<()>,
+}
+
+impl Pipes {
+    pub(super) fn open() -> Result<Self, Error> {
+        let (inbox, reads) = mpsc::sync_channel(8);
+        let (writes, outbound) = mpsc::sync_channel::<Write>(16);
+        let (done, drained) = mpsc::sync_channel(1);
+        let failures = inbox.clone();
+        std::thread::Builder::new()
+            .spawn(move || {
+                while let Ok(write) = outbound.recv() {
+                    if write.begin() && stdio::send(Some(write.frame)).is_err() {
+                        let _ = failures.send(Err(Error::Transport));
+                        return;
+                    }
+                }
+                let _ = done.send(());
+            })
+            .map_err(|_| Error::Transport)?;
+        // Process stdin may remain blocked until peer EOF. Use one session
+        // per client process and exit after close, including on failures.
+        std::thread::Builder::new()
+            .spawn(move || {
+                let _ = stdio::read_lines(|frame| inbox.send(Ok((Instant::now(), frame))).map_err(|_| ()));
+                let _ = inbox.send(Err(Error::Transport));
+            })
+            .map_err(|_| Error::Transport)?;
+        Ok(Self { reads, writes, drained })
+    }
+
+    pub(super) fn send(&self, write: Write) -> Result<(), Error> {
+        self.writes.try_send(write).map_err(|_| Error::Transport)
+    }
+
+    pub(super) fn read(&self, millis: u64) -> Result<Option<(Instant, String)>, Error> {
+        match self.reads.recv_timeout(Duration::from_millis(millis)) {
+            Ok(frame) => frame.map(Some),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(_) => Err(Error::Transport),
+        }
+    }
+
+    pub(super) fn close(self) {
+        drop(self.writes);
+        drop(self.reads);
+        let _ = self.drained.recv_timeout(Duration::from_millis(500));
+    }
+}

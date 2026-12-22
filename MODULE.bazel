@@ -1,0 +1,4 @@
+module(name = "prism_mcp_rattle")
+
+# Supply the pinned upstream rattle/ directory using --override_module.
+bazel_dep(name = "rattle")

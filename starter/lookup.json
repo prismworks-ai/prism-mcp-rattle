@@ -1,0 +1,19 @@
+{
+  "name": "stock.lookup",
+  "key": 7,
+  "policy": "inventory.read",
+  "inputSchema": {
+    "type": "object",
+    "properties": {"sku": {"type": "string", "minLength": 1, "maxLength": 32}},
+    "required": ["sku"],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": {"units": {"type": "integer", "minimum": 0}},
+    "required": ["units"],
+    "additionalProperties": false
+  },
+  "allowedSku": "A17",
+  "units": 7
+}

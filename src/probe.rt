@@ -1,0 +1,98 @@
+//! Synthetic test driver only. Neither mode is a protocol-speaking transport.
+#![dialect(Rust)]
+
+use crate::{envelope, framing, json, response};
+use crate::protocol::{self, Fault, Inbound};
+use crate::response::Outcome;
+use std::io::Read;
+
+fn rejected(trace: u64, fault: Fault, source: Option<&json::Value<'_>>) {
+    match fault.reply(source) {
+        Some(reply) => println!("op-{}\t{}\t{}\t{}", trace, fault.rule, fault.path, reply),
+        None => println!("op-{}\treply_limit\t\t-", trace),
+    }
+}
+
+// Test prefixes supply an independent host context only in this harness.
+fn stock_witness(catalog: &crate::catalog::Catalog<'_>, call: &protocol::Request<'_>,
+                 allow: bool, trace: u64) -> &'static str {
+    if !matches!(call.method, crate::wire::Method::CallTool) { return "stock_denied"; }
+    let Some(name) = call.params.text("name") else { return "stock_denied"; };
+    let mut host = crate::catalog_demo::host(trace);
+    if !allow { host.subject = 99; }
+    match catalog.prepare_decoded(name, call.params.get("arguments"), host, 10) {
+        Ok(_) => "stock_admitted",
+        Err(_) => "stock_denied",
+    }
+}
+
+fn inspect(catalog: &crate::catalog::Catalog<'_>, trace: u64, line: &str) {
+    // A client test supplies its original request and the candidate response.
+    // Only the harness uses tab separators. Protocol messages remain JSON.
+    let (line, grant) = match line.split_once('\t') {
+        Some(("A", message)) => (message, Some(true)),
+        Some(("D", message)) => (message, Some(false)),
+        _ => (line, None),
+    };
+    let (source, peer) = match line.strip_prefix("C\t") {
+        Some(pair) => {
+            let (request, reply) = pair.split_once('\t').unwrap();
+            (request, Some(reply))
+        }
+        None => (line, None),
+    };
+    let request = match json::decode(source) {
+        Ok(value) => value,
+        Err(_) => return rejected(trace, Fault::parse(), None),
+    };
+    let call = match protocol::receive(&request) {
+        Inbound::Silent(rule) => return println!("op-{}\t{}\t\t-", trace, rule),
+        Inbound::Reject(fault) => return rejected(trace, fault, Some(&request)),
+        Inbound::Request(call) => call,
+    };
+    if let Some(allow) = grant {
+        return println!("op-{}\t{}\t\t-", trace, stock_witness(catalog, &call, allow, trace));
+    }
+    let Some(raw) = peer else {
+        // A prepared request still needs catalog, schema and host policy checks.
+        return println!("op-{}\trequest\t\t-", trace);
+    };
+    let reply = match json::decode(raw) {
+        Ok(value) => value,
+        Err(_) => return println!("op-{}\tresponse_json\t\t-", trace),
+    };
+    let (rule, path) = match response::read(&call, &reply) {
+        Ok(Outcome::Complete(_)) => ("complete", ""),
+        Ok(Outcome::ToolError(_)) => ("tool_error", ""),
+        Ok(Outcome::InputRequired(_)) => ("input_required", ""),
+        Ok(Outcome::PeerError(code, _)) => (code.rule(), ""),
+        Err(diagnostic) => diagnostic,
+    };
+    println!("op-{}\t{}\t{}\t-", trace, rule, path);
+}
+
+pub(super) fn run(protocol_checks: bool) {
+    let catalog = crate::catalog_demo::snapshot();
+    let mut lines = framing::Lines::new();
+    let mut input = std::io::stdin().lock();
+    let mut chunk = [0u8; 4096];
+    let mut trace = 0u64;
+    loop {
+        let size = input.read(&mut chunk).unwrap();
+        if size == 0 { break; }
+        for byte in &chunk[..size] {
+            if let Some(line) = lines.push(*byte).unwrap() {
+                if protocol_checks {
+                    trace = trace.checked_add(1).expect("local trace IDs exhausted");
+                    inspect(&catalog, trace, &line);
+                } else {
+                    match json::decode(&line) {
+                        Ok(value) => println!("{:?}\t{}", envelope::classify(&value), value.encode()),
+                        Err(err) => println!("Rejected\t{:?}\t{}", err.problem, err.offset),
+                    }
+                }
+            }
+        }
+    }
+    lines.finish().unwrap();
+}

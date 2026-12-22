@@ -1,0 +1,30 @@
+name: Documentation or setup feedback
+description: Report a confusing guide, example or onboarding step.
+labels: ["documentation", "needs triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This report will be public. Use synthetic data and remove credentials, personal information and local paths.
+        For suspected vulnerabilities, [report privately](https://github.com/prismworks-ai/prism-mcp-rattle/security/advisories/new).
+  - type: input
+    id: page
+    attributes:
+      label: "Guide or example"
+      description: "Share a public page link or repository-relative file and section."
+    validations:
+      required: true
+  - type: textarea
+    id: gap
+    attributes:
+      label: "Where did you get stuck?"
+      description: "Include your platform and the step you tried, if relevant."
+    validations:
+      required: true
+  - type: textarea
+    id: change
+    attributes:
+      label: "Suggested correction"
+      description: "A sentence, command or missing prerequisite is enough."
+    validations:
+      required: false

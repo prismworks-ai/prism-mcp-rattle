@@ -1,0 +1,957 @@
+//! Synchronous server for one trusted principal and frozen registrations.
+#![dialect(Rust)]
+
+use crate::catalog::{Catalog, Context, Error, Permit, Record};
+use crate::envelope::{classify, Kind};
+use crate::interactions::{Broadcast, Change, Step};
+use crate::primitives::Operation;
+use crate::primitives::{Block, Service};
+use crate::protocol::{self, Fault, Id, Inbound};
+use crate::rounds::Rounds;
+use crate::streams::{self, Streams};
+use crate::wire::Method;
+use crate::{json, replies};
+use crate::{primitive_service::Admission, primitive_wire};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+/// Public strings for a visible tool. Keep both free of private policy details.
+pub struct View {
+    /// Description to advertise in tools/list.
+    pub description: &'static str,
+    /// Safe correction for a malformed input record.
+    pub correction: &'static str,
+}
+
+/// Connection settings supplied by the trusted host.
+pub struct Server {
+    /// Server implementation name.
+    pub name: &'static str,
+    /// Implementation version.
+    pub version: &'static str,
+    /// Authenticated tenant for this connection.
+    pub tenant: u64,
+    /// Authenticated subject for this connection.
+    pub subject: u64,
+    /// Exclusive per-call time budget in milliseconds including queue time.
+    pub timeout_ms: u64,
+    /// Return a public view or None to hide the tool from both listing and calls.
+    pub visible: fn(&Context, &str) -> Option<View>,
+}
+
+const LIMIT: usize = 8;
+
+struct Slot {
+    id: String,
+    token: Option<String>,
+    stop: Arc<AtomicBool>,
+    deadline: u64,
+    freshness: Option<(u64, Option<String>)>,
+    generation: u64,
+    revoked: bool,
+}
+
+impl Slot {
+    fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+
+    fn live(&self) -> bool {
+        !self.stop.load(Ordering::SeqCst)
+    }
+}
+
+type Renderer = fn(&str, &Record) -> Result<Vec<Block>, ()>;
+
+pub(super) enum Work<'a> {
+    Tool(Permit<'a>, String, Option<Renderer>),
+    Primitive(Admission<'a>),
+}
+
+pub(super) enum Delivery {
+    Record(Record),
+    Fields(String),
+}
+
+impl<'a> Work<'a> {
+    pub(super) fn invoke(self, now: u64) -> Result<Delivery, Error> {
+        match self {
+            Self::Primitive(permit) => permit.invoke(now).map(Delivery::Fields),
+            Self::Tool(permit, name, render) => {
+                let record = permit.invoke(now)?;
+                if let Some(render) = render {
+                    let blocks = render(&name, &record).map_err(|_| Error::InvalidOutput("content"))?;
+                    let fields = primitive_wire::encode_blocks(&blocks).map_err(Error::InvalidOutput)?;
+                    Ok(Delivery::Fields(format!(
+                        r#"{},"structuredContent":{}"#,
+                        fields,
+                        replies::encode_record(&record)
+                    )))
+                } else {
+                    Ok(Delivery::Record(record))
+                }
+            }
+        }
+    }
+}
+
+struct Job<'a> {
+    slot: Slot,
+    permit: Work<'a>,
+}
+
+/// Bounded driver for one connection. Only one handler executes at a time.
+pub struct Driver<'a> {
+    catalog: Option<&'a Catalog<'a>>,
+    service: Option<&'a Service>,
+    render: Option<Renderer>,
+    server: Server,
+    start: Instant,
+    attempt: u64,
+    pages: crate::paging::Pages,
+    streams: Streams,
+    rounds: Rounds,
+    extensions: Option<crate::extensions::Registry>,
+    logging: bool,
+    queue: Vec<Job<'a>>,
+    running: Option<Slot>,
+    closed: bool,
+}
+
+fn permitted(
+    tools: bool,
+    service: Option<&Service>,
+    policy: streams::Policy,
+    ctx: &Context,
+    key: &Change,
+    now: u64,
+) -> bool {
+    if !policy(ctx, key) {
+        return false;
+    }
+    match key {
+        Change::Tools => tools,
+        Change::Resources => service.is_some_and(|s| s.supports(&Method::ListResources)),
+        Change::Prompts => service.is_some_and(|s| s.supports(&Method::ListPrompts)),
+        Change::Resource(uri) => service.is_some_and(|s| {
+            s.prepare(
+                Context::new(ctx.tenant, ctx.subject, ctx.attempt, ctx.deadline),
+                Operation::Read(uri.clone()),
+                now,
+            )
+            .is_ok()
+        }),
+    }
+}
+
+pub(super) fn same(a: &str, b: &str) -> bool {
+    a == b || (a == "-0" && b == "0") || (a == "0" && b == "-0")
+}
+
+fn checked(message: String) -> Result<Option<String>, ()> {
+    if message.len() > crate::MAX_MESSAGE_BYTES {
+        Err(())
+    } else {
+        Ok(Some(message))
+    }
+}
+
+impl<'a> Driver<'a> {
+    /// Start an in-memory server for one frozen catalog.
+    ///
+    /// # Arguments
+    /// Borrow the catalog and supply the authenticated principal, visibility and time budget.
+    ///
+    /// # Returns
+    /// An idle driver. Time starts at zero in monotonic milliseconds.
+    ///
+    /// # Errors
+    /// Empty identity strings, zero handles or a zero timeout fail setup.
+    ///
+    /// # MCP
+    /// 2026-07-28 tools-only profile
+    ///
+    /// # Verification
+    /// Executable tests only.
+    ///
+    /// # Example
+    /// let mut driver = Driver::new(&catalog, settings(false)).unwrap();
+    pub fn new(catalog: &'a Catalog<'a>, server: Server) -> Result<Self, ()> {
+        Self::configured(Some(catalog), server, None)
+    }
+
+    /// Serve immutable resource and prompt definitions with optional tools.
+    ///
+    /// # Arguments
+    /// An optional frozen tool catalog, connection settings and a borrowed service.
+    ///
+    /// # Returns
+    /// A bounded driver with capabilities derived from the supplied registrations.
+    ///
+    /// # Errors
+    /// Reject invalid connection settings, as for new.
+    ///
+    /// # MCP
+    /// Supports synchronous resources, prompts and completion over the existing transport.
+    ///
+    /// # Verification
+    /// Tests exercise visibility, policy, cancellation and result checking.
+    ///
+    /// # Example
+    /// let mut driver = Driver::with_service(None, settings(), &service).unwrap();
+    pub fn with_service(
+        catalog: Option<&'a Catalog<'a>>,
+        server: Server,
+        service: &'a Service,
+    ) -> Result<Self, ()> {
+        Self::configured(catalog, server, Some(service))
+    }
+
+    /// Render validated tool outputs as content blocks.
+    ///
+    /// # Arguments
+    /// A pure renderer receiving the admitted tool name and validated record. Configure before receiving messages.
+    ///
+    /// # Returns
+    /// The configured driver with the default text rendering replaced.
+    ///
+    /// # Errors
+    /// Reject late changes. Invalid blocks after handler entry produce an internal error.
+    ///
+    /// # MCP
+    /// Preserves the structuredContent contract on tools/call results.
+    ///
+    /// # Verification
+    /// Covered by the rich tool response test.
+    ///
+    /// # Example
+    /// let mut driver = driver.with_content(render).unwrap();
+    pub fn with_content(mut self, render: fn(&str, &Record) -> Result<Vec<Block>, ()>) -> Result<Self, ()> {
+        if self.attempt != 0 || self.closed || self.catalog.is_none() {
+            return Err(());
+        }
+        self.render = Some(render);
+        Ok(self)
+    }
+
+    /// Configure private cache hints and deterministic page boundaries before serving.
+    ///
+    /// # Arguments
+    /// Maximum entries (1–64), cursor lifetime (1–86400000 ms) and freshness (0–86400000 ms). Defaults are 64, 60000 and 0.
+    ///
+    /// # Returns
+    /// The configured driver.
+    ///
+    /// # Errors
+    /// Invalid limits or an active or closed driver.
+    ///
+    /// # MCP
+    /// List cursors belong to the current driver. Primitive hints also respect grant expiry.
+    ///
+    /// # Verification
+    /// Local tests cover all four lists and resource reads.
+    ///
+    /// # Example
+    /// let mut driver = driver.with_paging(1, 60000, 30000).unwrap();
+    pub fn with_paging(mut self, page_size: usize, cursor_ms: u64, ttl_ms: u64) -> Result<Self, ()> {
+        if self.attempt != 0
+            || self.closed
+            || !(1..=64).contains(&page_size)
+            || cursor_ms == 0
+            || cursor_ms > 86_400_000
+            || ttl_ms > 86_400_000
+        {
+            return Err(());
+        }
+        self.pages = crate::paging::Pages::new(page_size, cursor_ms, ttl_ms);
+        Ok(self)
+    }
+
+    /// Retire cursors and paused interactions on a host policy change.
+    ///
+    /// # Arguments
+    /// None.
+    ///
+    /// # Returns
+    /// No value.
+    ///
+    /// # Errors
+    /// Infallible.
+    ///
+    /// # MCP
+    /// Reject old handles and revoke admitted work when a gate is installed. Notify clients separately.
+    ///
+    /// # Verification
+    /// Tested before continuation and worker delivery.
+    ///
+    /// # Example
+    /// driver.invalidate();
+    pub fn invalidate(&mut self) {
+        self.pages.clear();
+        self.rounds.clear();
+        // Revoke admitted interaction work before another handler can enter.
+        if self.rounds.gate.is_some() {
+            for job in &mut self.queue {
+                job.slot.revoked = true;
+                job.slot.stop();
+            }
+            if let Some(slot) = &mut self.running {
+                if slot.live() {
+                    slot.revoked = true;
+                    slot.stop();
+                }
+            }
+        }
+    }
+
+    /// Enable a per-attempt decision after authorization and before handler entry.
+    ///
+    /// # Arguments
+    /// A side-effect-free hook receiving the host context, method and original JSON parameters without metadata or retry fields.
+    ///
+    /// # Returns
+    /// Driver with a bounded single-use continuation store.
+    ///
+    /// # Errors
+    /// Reject a second installation, active driver or closed connection.
+    ///
+    /// # MCP
+    /// Request form or URL inputs for calls, reads and prompt rendering. Verify external completion independently.
+    ///
+    /// # Verification
+    /// Tested with swapped, denied and replayed retries.
+    ///
+    /// # Example
+    /// let mut driver = driver.with_interactions(gate).unwrap();
+    pub fn with_interactions(mut self, gate: fn(&Context, &str, &str) -> Step) -> Result<Self, ()> {
+        if self.attempt != 0 || self.closed || self.rounds.gate.is_some() {
+            return Err(());
+        }
+        self.rounds.gate = Some(gate);
+        Ok(self)
+    }
+
+    /// Install a frozen registry of synchronous extension queries.
+    ///
+    /// # Arguments
+    /// Compiled descriptors with an explicit policy and handler on every route.
+    ///
+    /// # Returns
+    /// A driver that advertises the installed revisions.
+    ///
+    /// # Errors
+    /// Reject client-only entries, late changes and duplicate registration.
+    ///
+    /// # MCP
+    /// Require compatible per-request extension settings and dependencies.
+    ///
+    /// # Verification
+    /// Tests exercise discovery, denial, missing support and malformed output.
+    ///
+    /// # Example
+    /// let mut driver = driver.with_extensions(registry).unwrap();
+    pub fn with_extensions(mut self, registry: crate::extensions::Registry) -> Result<Self, ()> {
+        if self.attempt != 0 || self.closed || self.extensions.is_some() || !registry.ready() { return Err(()); }
+        self.extensions = Some(registry);
+        Ok(self)
+    }
+
+    /// Explicitly enable deprecated interaction and diagnostic paths.
+    ///
+    /// # Arguments
+    /// Enable roots, text sampling and per-request logging independently.
+    ///
+    /// # Returns
+    /// A configured driver. Use a gate to request input.
+    ///
+    /// # Errors
+    /// Closed, active, empty or repeated configuration.
+    ///
+    /// # MCP
+    /// Modern embedded requests only. A log requires a client level.
+    ///
+    /// # Verification
+    /// Tested with synthetic approved values and disabled capabilities.
+    ///
+    /// # Example
+    /// let mut driver = driver.with_deprecated(true, true, true).unwrap();
+    pub fn with_deprecated(mut self, roots: bool, sampling: bool, logging: bool) -> Result<Self, ()> {
+        if self.closed || self.attempt != 0 || self.logging || self.rounds.deprecated != (false,false)
+            || !(roots || sampling || logging) { return Err(()); }
+        self.logging = logging;
+        self.rounds.deprecated = (roots, sampling);
+        Ok(self)
+    }
+
+    /// Enable subscription filters for registered capabilities.
+    ///
+    /// # Arguments
+    /// An authorization hook and an optional nonblocking stdio event source.
+    ///
+    /// # Returns
+    /// The configured driver.
+    ///
+    /// # Errors
+    /// Reject late, duplicate or closed registration.
+    ///
+    /// # MCP
+    /// Recheck policy at acknowledgement and delivery. A resource update also requires read access.
+    ///
+    /// # Verification
+    /// Tested with partial filters, revocation and cancellation.
+    ///
+    /// # Example
+    /// let mut driver = driver.with_subscriptions(allow, None).unwrap();
+    pub fn with_subscriptions(
+        mut self,
+        policy: fn(&Context, &Change) -> bool,
+        source: Option<fn() -> Option<Broadcast>>,
+    ) -> Result<Self, ()> {
+        if self.attempt != 0 || self.closed || self.streams.policy.is_some() {
+            return Err(());
+        }
+        self.streams.policy = Some(policy);
+        self.streams.source = source;
+        Ok(self)
+    }
+
+    /// Deliver a host change to matching subscriptions.
+    ///
+    /// # Arguments
+    /// A list change or exact resource URI.
+    ///
+    /// # Returns
+    /// Ordered frames for immediate bounded delivery. Revoked listeners receive a terminal result.
+    ///
+    /// # Errors
+    /// Reject closed or disabled streams and invalid URIs.
+    ///
+    /// # MCP
+    /// Uses the opening request ID as subscription metadata.
+    ///
+    /// # Verification
+    /// Tested against accepted and rejected filters.
+    ///
+    /// # Example
+    /// let frames = driver.publish(Change::Tools).unwrap();
+    pub fn publish(&mut self, change: Change) -> Result<Vec<String>, ()> {
+        if self.closed || self.streams.policy.is_none() {
+            return Err(());
+        }
+        if let Change::Resource(uri) = &change {
+            if !crate::template::uri(uri) {
+                return Err(());
+            }
+        }
+        if !matches!(change, Change::Resource(_)) {
+            self.pages.clear();
+        }
+        self.attempt = self.attempt.checked_add(1).ok_or(())?;
+        let now = self.now();
+        let ctx = Context::new(
+            self.server.tenant,
+            self.server.subject,
+            self.attempt,
+            now.checked_add(self.server.timeout_ms).ok_or(())?,
+        );
+        let allowed =
+            permitted(self.catalog.is_some(), self.service, self.streams.policy.unwrap(), &ctx, &change, now);
+        Ok(self.streams.publish(&change, allowed))
+    }
+
+    /// Gracefully finish all current listeners.
+    ///
+    /// # Arguments
+    /// None.
+    ///
+    /// # Returns
+    /// Terminal frames to flush in order before closing the transport.
+    ///
+    /// # Errors
+    /// Infallible. Discard frames on transport failure.
+    ///
+    /// # MCP
+    /// An abrupt shutdown clears subscriptions silently.
+    ///
+    /// # Verification
+    /// Tested with interleaved streams and repeat closure.
+    ///
+    /// # Example
+    /// let endings = driver.end_subscriptions();
+    pub fn end_subscriptions(&mut self) -> Vec<String> {
+        self.streams.end()
+    }
+
+    pub(super) fn poll_source(&mut self) -> Result<Vec<String>, ()> {
+        if self.streams.active() {
+            if let Some(poll) = self.streams.source {
+                match poll() {
+                    Some(Broadcast::Changed(key)) => return self.publish(key),
+                    Some(Broadcast::End) => return Ok(self.end_subscriptions()),
+                    None => {}
+                }
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    fn configured(
+        catalog: Option<&'a Catalog<'a>>,
+        server: Server,
+        service: Option<&'a Service>,
+    ) -> Result<Self, ()> {
+        if server.tenant == 0
+            || server.subject == 0
+            || server.timeout_ms == 0
+            || server.name.is_empty()
+            || server.version.is_empty()
+        {
+            return Err(());
+        }
+        Ok(Self {
+            catalog,
+            service,
+            render: None,
+            server,
+            start: Instant::now(),
+            attempt: 0,
+            streams: Streams::new(),
+            rounds: Rounds::new(),
+            extensions: None,
+            logging: false,
+            pages: crate::paging::Pages::new(64, 60000, 0),
+            queue: Vec::new(),
+            running: None,
+            closed: false,
+        })
+    }
+
+    pub(super) fn clock(&self) -> Instant {
+        self.start
+    }
+
+    fn now(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64
+    }
+
+    fn conflict(&self, value: &str, token: bool) -> bool {
+        let matches = |s: &Slot| {
+            if token {
+                s.token.as_ref().is_some_and(|t| same(t, value))
+            } else {
+                same(&s.id, value)
+            }
+        };
+        (!token && self.streams.contains(value))
+            || self.running.as_ref().is_some_and(matches)
+            || self.queue.iter().any(|j| matches(&j.slot))
+    }
+
+    fn cancel(&mut self, id: &str) {
+        self.streams.cancel(id);
+        self.rounds.cancel(id);
+        if let Some(index) = self.queue.iter().position(|job| same(&job.slot.id, id)) {
+            self.queue.remove(index).slot.stop();
+        } else if let Some(active) = &mut self.running {
+            if same(&active.id, id) {
+                active.revoked = false;
+                active.stop();
+            }
+        }
+    }
+
+    /// Process one unframed JSON message and queue an admitted call.
+    ///
+    /// # Arguments
+    /// Pass one UTF-8 JSON text. Preserve arrival order for notifications.
+    ///
+    /// # Returns
+    /// An immediate reply, an admission progress message or silence. Drain calls with step.
+    ///
+    /// # Errors
+    /// Wire faults become protocol replies. On Err close the transport and shut down.
+    ///
+    /// # MCP
+    /// 2026-07-28 server/discover, tools/list, tools/call and notifications/cancelled
+    ///
+    /// # Verification
+    /// Synthetic exchanges exercise typed IDs, visibility and cancellation.
+    ///
+    /// # Example
+    /// assert!(driver.receive(CALL).unwrap().is_none());
+    pub fn receive(&mut self, frame: &str) -> Result<Option<String>, ()> {
+        if self.closed {
+            return Err(());
+        }
+        let started = self.now();
+        let value = match json::decode(frame) {
+            Ok(v) => v,
+            Err(_) => return Fault::parse().reply(None).map(Some).ok_or(()),
+        };
+        if value.text("method") == Some("notifications/cancelled") && classify(&value) == Kind::Notification {
+            if let Some(params) = value.get("params") {
+                if params.optional_text("reason") {
+                    if let Some(id) = params.get("requestId").and_then(Id::parse) {
+                        self.cancel(&id.value().encode());
+                    }
+                }
+            }
+            return Ok(None);
+        }
+        if value.get("method").is_some() {
+            if let Some(id) = value.get("id").and_then(Id::parse) {
+                if self.conflict(&id.value().encode(), false) {
+                    // Do not issue a second terminal reply for an active ID.
+                    return checked(
+                        r#"{"jsonrpc":"2.0","error":{"code":-32600,"message":"Duplicate active request ID."}}"#
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        if let (Some(registry), Some(method)) = (&self.extensions, value.text("method")) {
+            if registry.known(method) && classify(&value) == Kind::Request {
+                if let Some(id) = value.get("id").and_then(Id::parse) {
+                    let id = id.value().encode();
+                    if id.len() > crate::MAX_MESSAGE_BYTES - 256 { return Err(()); }
+                    let Some(params) = value.get("params") else {
+                        return checked(replies::fault(&id, -32602, "Missing parameters."));
+                    };
+                    let meta = match crate::metadata::request(params) {
+                        Ok(meta) => meta,
+                        Err(fault) => return fault.reply(Some(&value)).map(Some).ok_or(()),
+                    };
+                    if meta.progress.is_some() { return checked(replies::fault(&id, -32602, "No progress.")); }
+                    self.attempt = self.attempt.checked_add(1).ok_or(())?;
+                    let deadline = started.checked_add(self.server.timeout_ms).ok_or(())?;
+                    let mut ctx = Context::new(self.server.tenant, self.server.subject, self.attempt, deadline);
+                    ctx.stop = Some((Arc::new(AtomicBool::new(false)), self.start));
+                    return checked(registry.dispatch(method, &id, params, meta.capabilities, &ctx, &self.server));
+                }
+            }
+        }
+        let request = match protocol::receive(&value) {
+            Inbound::Silent(_) => return Ok(None),
+            Inbound::Reject(fault) => return fault.reply(Some(&value)).map(Some).ok_or(()),
+            Inbound::Request(request) => request,
+        };
+        let id = request.id.value().encode();
+        // Reserve enough space for a bounded terminal error before admitting effects.
+        if id.len() > crate::MAX_MESSAGE_BYTES - 256 {
+            return Err(());
+        }
+        let token = request.meta.progress.map(|p| p.value().encode());
+        if token.as_ref().is_some_and(|t| self.conflict(t, true)) {
+            return checked(replies::fault(&id, -32602, "Progress token already active."));
+        }
+        self.attempt = self.attempt.checked_add(1).ok_or(())?;
+        let deadline = started.checked_add(self.server.timeout_ms).ok_or(())?;
+        let mut context = Context::new(self.server.tenant, self.server.subject, self.attempt, deadline);
+        let round = if matches!(request.method, Method::CallTool | Method::ReadResource | Method::GetPrompt) {
+            match self.rounds.begin(
+                &mut context,
+                &request,
+                value.text("method").ok_or(())?,
+                &id,
+                started,
+                frame.len(),
+            ) {
+                Ok(round) => round,
+                Err(()) => return checked(replies::fault(&id, -32602, "Invalid interaction.")),
+            }
+        } else {
+            None
+        };
+        let deadline = context.deadline;
+        let unavailable = || replies::fault(&id, -32601, "Method not found");
+        match request.method {
+            Method::SubscriptionsListen => {
+                let Some(policy) = self.streams.policy else {
+                    return checked(unavailable());
+                };
+                let filter = request.params.get("notifications").and_then(streams::parse).ok_or(())?;
+                let tools = self.catalog.is_some();
+                let service = self.service;
+                return checked(
+                    self.streams
+                        .listen(&id, filter, |key| permitted(tools, service, policy, &context, key, started)),
+                );
+            }
+            Method::Discover => {
+                let mut extra = Vec::new();
+                if let Some(registry) = &self.extensions { extra.push(registry.field()); }
+                if self.logging { extra.push(r#""logging":{}"#.to_string()); }
+                return checked(replies::discover(
+                    &self.server,
+                    &id,
+                    self.catalog.is_some(),
+                    self.service,
+                    self.pages.hints(started, u64::MAX, None),
+                    self.streams.policy.is_some(),
+                    &extra.join(","),
+                ))
+            }
+            Method::ListTools => {
+                let Some(catalog) = self.catalog else {
+                    return checked(unavailable());
+                };
+                return checked(replies::list(
+                    &self.server,
+                    catalog,
+                    &context,
+                    &id,
+                    &mut self.pages,
+                    request.params.text("cursor"),
+                    started,
+                ));
+            }
+            Method::CallTool => {}
+            _ => {
+                let Some(service) = self.service else {
+                    return checked(unavailable());
+                };
+                if !service.supports(&request.method) {
+                    return checked(unavailable());
+                }
+                if self.queue.len() + (self.running.is_some() as usize) >= LIMIT {
+                    return checked(replies::fault(&id, -32000, "Server busy."));
+                }
+                let op = primitive_wire::operation(&request.method, request.params).map_err(|_| ())?;
+                let stop = Arc::new(AtomicBool::new(false));
+                context.stop = Some((stop.clone(), self.start));
+                let mut permit = match service.prepare(context, op, self.now()) {
+                    Ok(permit) => permit,
+                    Err(_) => return checked(replies::fault(&id, -32602, "Invalid parameters.")),
+                };
+                if let Some(reply) = self.rounds.ask(round, permit.grant(), &id, request.meta.capabilities) {
+                    return checked(reply);
+                }
+                let freshness = match permit.page(&mut self.pages, request.params.text("cursor"), started) {
+                    Ok(hints) => hints,
+                    Err(error) => return checked(error.reply(&id)),
+                };
+                let slot = Slot {
+                    id,
+                    token,
+                    deadline,
+                    stop,
+                    revoked: false,
+                    freshness,
+                    generation: self.pages.generation,
+                };
+                self.queue.push(Job { slot, permit: Work::Primitive(permit) });
+                return Ok(None);
+            }
+        }
+        let Some(catalog) = self.catalog else {
+            return checked(unavailable());
+        };
+        let name = request.params.text("name").ok_or(())?;
+        if catalog.schemas(name).is_none() {
+            return checked(replies::fault(&id, -32602, "Unknown tool."));
+        }
+        let Some(view) = (self.server.visible)(&context, name) else {
+            return checked(replies::fault(&id, -32602, "Unknown tool."));
+        };
+        if self.queue.len() + (self.running.is_some() as usize) >= LIMIT {
+            return checked(replies::fault(&id, -32000, "Server busy."));
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        context.stop = Some((stop.clone(), self.start));
+        let permit = match catalog.prepare_decoded(name, request.params.get("arguments"), context, started) {
+            Ok(permit) => permit,
+            Err(Error::InvalidInput(_)) => {
+                return checked(replies::tool_error(&self.server, &id, view.correction))
+            }
+            Err(Error::Unavailable) => return checked(replies::fault(&id, -32602, "Unknown tool.")),
+            Err(Error::Stale) => return checked(replies::fault(&id, -32000, "Tool call expired.")),
+            Err(_) => return checked(replies::internal(&id)),
+        };
+        if let Some(reply) = self.rounds.ask(round, permit.grant(), &id, request.meta.capabilities) {
+            return checked(reply);
+        }
+        if self.now() >= deadline {
+            return checked(replies::fault(&id, -32000, "Tool call expired."));
+        }
+        let progress = match &token {
+            Some(t) => checked(replies::progress(t))?,
+            None if self.logging => crate::deprecated::notice(request.params),
+            None => None,
+        };
+        self.queue.push(Job {
+            slot: Slot {
+                id,
+                token,
+                deadline,
+                stop,
+                revoked: false,
+                freshness: None,
+                generation: self.pages.generation,
+            },
+            permit: Work::Tool(permit, name.to_string(), self.render),
+        });
+        Ok(progress)
+    }
+
+    pub(super) fn take(&mut self) -> Option<Work<'a>> {
+        if self.closed || self.running.is_some() || self.queue.is_empty() {
+            return None;
+        }
+        let job = self.queue.remove(0);
+        self.running = Some(job.slot);
+        Some(job.permit)
+    }
+
+    pub(super) fn finish(&mut self, result: Result<Delivery, Error>) -> Result<Option<String>, ()> {
+        let slot = self.running.take().ok_or(())?;
+        if slot.revoked && !self.closed {
+            return checked(replies::fault(&slot.id, -32602, "Authorization changed."));
+        }
+        if !slot.live() || self.closed {
+            return Ok(None);
+        }
+        if self.now() >= slot.deadline {
+            return checked(replies::fault(&slot.id, -32000, "Tool call expired."));
+        }
+        match result {
+            Ok(Delivery::Fields(mut fields)) => {
+                if let Some((until, next)) = slot.freshness {
+                    let now = self.now();
+                    if now >= until || slot.generation != self.pages.generation {
+                        return checked(replies::fault(&slot.id, -32602, "Result expired."));
+                    }
+                    fields.push(',');
+                    fields.push_str(&self.pages.hints(now, until, next.as_deref()));
+                }
+                checked(replies::complete(&self.server, &slot.id, &fields))
+            }
+            Ok(Delivery::Record(record)) => checked(replies::outcome(&self.server, &slot.id, Ok(record))),
+            Err(error) => checked(replies::outcome(&self.server, &slot.id, Err(error))),
+        }
+    }
+
+    // Deadline processing stays on the transport thread even while a handler runs.
+    pub(super) fn wait_ms(&self) -> Option<u64> {
+        let mut until = self.queue.first().map(|job| job.slot.deadline);
+        if let Some(slot) = &self.running {
+            if slot.live() {
+                until = Some(slot.deadline);
+            }
+        }
+        if let Some(end) = self.rounds.until() {
+            until = Some(until.map_or(end, |u| u.min(end)));
+        }
+        let wait = until.map(|t| t.saturating_sub(self.now()));
+        if self.streams.active() && self.streams.source.is_some() {
+            Some(wait.unwrap_or(50).min(50))
+        } else {
+            wait
+        }
+    }
+
+    pub(super) fn expire(&mut self) -> Option<String> {
+        let now = self.now();
+        self.rounds.expire(now);
+        if let Some(slot) = &self.running {
+            if slot.live() && now >= slot.deadline {
+                slot.stop();
+                return Some(replies::fault(&slot.id, -32000, "Tool call expired."));
+            }
+        }
+        if self.queue.first().is_some_and(|j| now >= j.slot.deadline) {
+            let job = self.queue.remove(0);
+            job.slot.stop();
+            return Some(replies::fault(&job.slot.id, -32000, "Tool call expired."));
+        }
+        None
+    }
+
+    pub(super) fn idle(&self) -> bool {
+        self.queue.is_empty() && self.running.is_none()
+    }
+
+    /// Execute the oldest queued call synchronously in memory.
+    ///
+    /// # Arguments
+    /// Borrow the driver exclusively until the handler returns.
+    ///
+    /// # Returns
+    /// One terminal reply or None when idle.
+    ///
+    /// # Errors
+    /// Handler and validation errors are sanitized. On Err shut down.
+    ///
+    /// # MCP
+    /// 2026-07-28 tools/call
+    ///
+    /// # Verification
+    /// Tests count actual handler entry separately from the reply.
+    ///
+    /// # Example
+    /// let reply = driver.step().unwrap().unwrap();
+    pub fn step(&mut self) -> Result<Option<String>, ()> {
+        if self.closed {
+            return Err(());
+        }
+        let Some(permit) = self.take() else {
+            return Ok(None);
+        };
+        self.finish(permit.invoke(self.now()))
+    }
+
+    /// Discard pending work and stop accepting messages.
+    ///
+    /// # Arguments
+    /// Borrow this driver exclusively.
+    ///
+    /// # Returns
+    /// No response. Repeated shutdown is safe.
+    ///
+    /// # Errors
+    /// Completed effects remain the host's responsibility.
+    ///
+    /// # MCP
+    /// Local connection teardown
+    ///
+    /// # Verification
+    /// Tests cover closing before entry.
+    ///
+    /// # Example
+    /// driver.shutdown();
+    pub fn shutdown(&mut self) {
+        self.invalidate();
+        self.streams.clear();
+        self.closed = true;
+        if let Some(slot) = &self.running {
+            slot.stop();
+        }
+        self.queue.clear();
+    }
+
+    /// Run the driver on process stdin and stdout until input closes.
+    ///
+    /// # Arguments
+    /// Transfer ownership of a fresh driver. Reserve stdout for the protocol.
+    ///
+    /// # Returns
+    /// Success after clean EOF drains accepted work.
+    ///
+    /// # Errors
+    /// Framing and I/O failure stop admission. End the process on Err.
+    ///
+    /// # MCP
+    /// 2026-07-28 stdio
+    ///
+    /// # Verification
+    /// Direct process tests with synthetic inputs only.
+    ///
+    /// # Example
+    /// if driver.serve_stdio().is_err() { std::process::exit(1); }
+    pub fn serve_stdio(self) -> Result<(), ()> {
+        if self.closed || !self.idle() {
+            return Err(());
+        }
+        crate::stdio::run(self)
+    }
+}

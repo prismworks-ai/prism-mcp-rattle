@@ -1,0 +1,278 @@
+//! Connection-owned retry state. Host identity and registry are immutable on a driver.
+#![dialect(Rust)]
+
+use crate::catalog::Context;
+use crate::client::Error;
+use crate::interactions::{quote, Challenge, Decision, Step};
+use crate::json::{self, Value};
+use crate::protocol::Request;
+use crate::{paging, replies};
+
+const ROUNDS: usize = 5;
+const WINDOW: u64 = 120000;
+const LIMIT: usize = crate::MAX_MESSAGE_BYTES;
+type Questions = Vec<(String, Challenge)>;
+pub(super) type Gate = fn(&Context, &str, &str) -> Step;
+
+fn params(value: &Value<'_>) -> String {
+    let Value::Object(entries) = value else {
+        return String::new();
+    };
+    entries
+        .iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "_meta" | "requestState" | "inputResponses"))
+        .map(|(k, v)| format!("{}:{}", quote(k), v.encode()))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+pub(super) struct Round {
+    method: String,
+    original: String,
+    caps: String,
+    client: Option<String>,
+    ids: Vec<String>,
+    bytes: usize,
+    until: u64,
+}
+
+struct Waiting {
+    token: String,
+    round: Round,
+    questions: Vec<(String, String, Challenge)>,
+    inputs: Vec<(String, Decision)>,
+}
+
+pub(super) struct Rounds {
+    pub(super) gate: Option<Gate>,
+    waiting: Vec<Waiting>,
+    pub(super) deprecated: (bool, bool),
+}
+
+impl Rounds {
+    pub(super) fn new() -> Self {
+        Self { gate: None, waiting: Vec::new(), deprecated: (false, false) }
+    }
+    pub(super) fn clear(&mut self) {
+        self.waiting.clear();
+    }
+    pub(super) fn cancel(&mut self, id: &str) {
+        self.waiting.retain(|w| !w.round.ids.last().is_some_and(|s| s == id));
+    }
+    pub(super) fn expire(&mut self, now: u64) {
+        self.waiting.retain(|w| w.round.until > now);
+    }
+    pub(super) fn until(&self) -> Option<u64> {
+        self.waiting.iter().map(|w| w.round.until).min()
+    }
+
+    // Remove before checking supplied answers. Failed redemption cannot be replayed.
+    pub(super) fn begin(
+        &mut self,
+        ctx: &mut Context,
+        req: &Request<'_>,
+        method: &str,
+        id: &str,
+        now: u64,
+        bytes: usize,
+    ) -> Result<Option<Round>, ()> {
+        self.expire(now);
+        let token = req.params.text("requestState");
+        let answers = req.params.get("inputResponses");
+        if self.gate.is_none() {
+            if token.is_some() || answers.is_some() {
+                return Err(());
+            }
+            return Ok(None);
+        }
+        let original = format!("{{{}}}", params(req.params));
+        let caps = req.meta.capabilities.encode();
+        let client = req.meta.client.map(|v| v.encode());
+        let current = if id == "-0" { "0" } else { id };
+        let mut round = if let Some(token) = token {
+            let at = self.waiting.iter().position(|w| w.token == token).ok_or(())?;
+            let saved = self.waiting.remove(at);
+            let r = saved.round;
+            if r.method != method
+                || r.original != original
+                || r.caps != caps
+                || r.client != client
+                || r.ids.iter().any(|old| old == current)
+            {
+                return Err(());
+            }
+            let entries = match answers {
+                Some(Value::Object(entries)) => entries.as_slice(),
+                None if saved.questions.is_empty() => &[],
+                _ => return Err(()),
+            };
+            if entries.len() != saved.questions.len() {
+                return Err(());
+            }
+            ctx.round = r.ids.len();
+            ctx.inputs = saved.inputs;
+            for (wire, local, q) in saved.questions {
+                let (_, data) = entries.iter().find(|(k, _)| k == &wire).ok_or(())?;
+                let answer = q.answer(data).ok_or(())?;
+                if matches!(answer, Decision::Decline | Decision::Cancel) {
+                    return Err(());
+                }
+                ctx.inputs.push((local, answer));
+            }
+            ctx.deadline = ctx.deadline.min(r.until);
+            r
+        } else {
+            if answers.is_some() {
+                return Err(());
+            }
+            Round {
+                method: method.to_string(),
+                original,
+                caps,
+                client,
+                ids: Vec::new(),
+                bytes: 0,
+                until: now.saturating_add(WINDOW),
+            }
+        };
+        round.bytes += bytes;
+        if round.bytes > LIMIT {
+            return Err(());
+        }
+        round.ids.push(current.to_string());
+        Ok(Some(round))
+    }
+
+    pub(super) fn ask(
+        &mut self,
+        round: Option<Round>,
+        grant: (&Context, u64),
+        id: &str,
+        capabilities: &Value<'_>,
+    ) -> Option<String> {
+        let mut round = round?;
+        let (ctx, until) = grant;
+        let denied = || replies::fault(id, -32602, "Interaction declined or unavailable.");
+        let questions = match (self.gate?)(ctx, &round.method, &round.original) {
+            Step::Proceed => return None,
+            Step::Deny => return Some(denied()),
+            Step::Ask(q) => q,
+        };
+        if round.ids.len() > ROUNDS || questions.len() > 8 {
+            return Some(denied());
+        }
+        if self.waiting.len() >= 8 {
+            return Some(replies::fault(id, -32000, "Interaction limit."));
+        }
+        let Ok(token) = paging::opaque() else {
+            return Some(replies::internal(id));
+        };
+        let Ok(prefix) = paging::opaque() else {
+            return Some(replies::internal(id));
+        };
+        let mut keys = Vec::new();
+        let mut encoded = Vec::new();
+        let elicit = capabilities.get("elicitation");
+        for (name, q) in questions {
+            if !crate::catalog::identifier(&name)
+                || keys.iter().any(|(_, k, _)| k == &name)
+                || ctx.inputs.iter().any(|(k, _)| k == &name)
+            {
+                return Some(denied());
+            }
+            if matches!(q, Challenge::Roots | Challenge::Sample(..)) {
+                let (key, enabled) = if matches!(q, Challenge::Roots) { ("roots", self.deprecated.0) }
+                    else { ("sampling", self.deprecated.1) };
+                if !enabled { return Some(denied()); }
+                if capabilities.get(key).is_none() {
+                    return Some(format!(r#"{{"jsonrpc":"2.0","id":{},"error":{{"code":-32021,"message":"Missing capability.","data":{{"requiredCapabilities":{{"{}":{{}}}}}}}}}}"#, id, key));
+                }
+            }
+            let mode = if matches!(q, Challenge::Url(..)) { "url" } else { "form" };
+            if matches!(q, Challenge::Url(..) | Challenge::Form(..)) && !elicit.is_some_and(|e| e.get(mode).is_some() || (mode == "form" && e.get("url").is_none())) {
+                return Some(format!(
+                    r#"{{"jsonrpc":"2.0","id":{},"error":{{"code":-32021,"message":"Elicitation capability required.","data":{{"requiredCapabilities":{{"elicitation":{{"{}":{{}}}}}}}}}}}}"#,
+                    id, mode
+                ));
+            }
+            let Some(raw) = q.encode() else {
+                return Some(replies::internal(id));
+            };
+            let wire = format!("{}-{}", prefix, keys.len());
+            encoded.push(format!("{}:{}", quote(&wire), raw));
+            keys.push((wire, name, q));
+        }
+        let extra = if encoded.is_empty() {
+            String::new()
+        } else {
+            format!(r#","inputRequests":{{{}}}"#, encoded.join(","))
+        };
+        let reply = format!(
+            r#"{{"jsonrpc":"2.0","id":{},"result":{{"resultType":"input_required","requestState":{}{}}}}}"#,
+            id,
+            quote(&token),
+            extra
+        );
+        round.bytes += reply.len();
+        if round.bytes > LIMIT {
+            return Some(denied());
+        }
+        round.until = round.until.min(until);
+        self.waiting.push(Waiting { token, round, questions: keys, inputs: ctx.inputs.clone() });
+        Some(reply)
+    }
+}
+
+pub(super) struct Pause {
+    pub(super) questions: Questions,
+    state: Option<String>,
+}
+
+impl Pause {
+    pub(super) fn parse(result: &Value<'_>, origins: &[String]) -> Result<Self, Error> {
+        let mut questions = Vec::new();
+        if let Some(Value::Object(entries)) = result.get("inputRequests") {
+            if entries.len() > 8 {
+                return Err(Error::Unsupported);
+            }
+            for (key, value) in entries {
+                if key.len() > 256 {
+                    return Err(Error::Unsupported);
+                }
+                let q = Challenge::parse(value, origins).ok_or(Error::Unsupported)?;
+                questions.push((key.clone(), q));
+            }
+        }
+        Ok(Self { questions, state: result.text("requestState").map(str::to_string) })
+    }
+
+    pub(super) fn retry(&self, original: &str, answers: &[(String, Decision)]) -> Result<(String, String), Error> {
+        let bad = Error::Input("elicitation");
+        if answers.len() != self.questions.len() {
+            return Err(bad);
+        }
+        let mut values = Vec::new();
+        for (key, q) in &self.questions {
+            let (_, a) = answers.iter().find(|(k, _)| k == key).ok_or(Error::Input("input key"))?;
+            let raw = a.encode(q).ok_or(Error::Input("answer"))?;
+            values.push(format!("{}:{}", quote(key), raw));
+        }
+        let frame = json::decode(original).map_err(|_| Error::Malformed)?;
+        let base = params(frame.get("params").ok_or(Error::Malformed)?);
+        let mut fields = if base.is_empty() { String::new() } else { format!(",{}", base) };
+        if !values.is_empty() {
+            fields.push_str(&format!(r#","inputResponses":{{{}}}"#, values.join(",")));
+        }
+        if let Some(state) = &self.state {
+            fields.push_str(&format!(r#","requestState":{}"#, quote(state)));
+        }
+        Ok((frame.text("method").ok_or(Error::Malformed)?.to_string(), fields))
+    }
+}
+
+pub(super) fn budget(round: usize, bytes: usize) -> bool {
+    round < ROUNDS && bytes <= LIMIT
+}
+pub(super) fn deadline(start: u64, deadline: u64) -> u64 {
+    deadline.min(start.saturating_add(WINDOW))
+}

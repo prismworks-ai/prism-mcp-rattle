@@ -1,0 +1,253 @@
+//! Explicit host decisions and typed notification selectors. No navigation or UI.
+#![dialect(Rust)]
+
+use crate::catalog::{Record, Scalar};
+use crate::json::{self, Value};
+use crate::{schema, template};
+
+/// A question to present to a human. Treat all peer text as untrusted.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Challenge {
+    /// Deprecated roots query. Never enumerate or open files automatically.
+    Roots,
+    /// Deprecated single user text request and maximum token count.
+    Sample(String, u32),
+    /// Message and a flat elicitation schema as JSON. Never ask for secrets here.
+    Form(String, String),
+    /// Message and complete HTTPS URL. Show the origin and require consent before opening externally.
+    Url(String, String),
+}
+
+/// A host decision for one server-assigned input key.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Decision {
+    /// Explicitly approved local file URIs. These grant no permissions.
+    Roots(Vec<String>),
+    /// Reviewed model name and assistant text. No automatic generation.
+    Sample(String, String),
+    /// User reviewed and submitted these form fields.
+    Submit(Record),
+    /// User consented to external navigation. The server must independently check completion.
+    Opened,
+    /// Explicit refusal.
+    Decline,
+    /// Dismissal without a decision.
+    Cancel,
+}
+
+/// Decision of the server interaction hook after ordinary admission.
+pub enum Step {
+    /// Continue with this attempt's newly issued permit.
+    Proceed,
+    /// Stop without handler entry.
+    Deny,
+    /// Named challenges, or empty for a state-only retry. Context inputs retain these names across rounds.
+    Ask(Vec<(String, Challenge)>),
+}
+
+/// One subscription selector or an actual change. Resource matches exact URIs.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Change {
+    /// Tool catalog changed.
+    Tools,
+    /// Prompt catalog changed.
+    Prompts,
+    /// Resource catalog changed.
+    Resources,
+    /// Contents changed at this URI.
+    Resource(String),
+}
+
+/// Optional nonblocking host event source for the stdio loop.
+pub enum Broadcast {
+    /// Publish to currently authorized matching listeners.
+    Changed(Change),
+    /// Gracefully complete all current subscriptions.
+    End,
+}
+
+pub(super) fn quote(s: &str) -> String {
+    Value::Text(s.to_string()).encode()
+}
+
+pub(super) fn only(value: &Value<'_>, keys: &[&str]) -> bool {
+    matches!(value, Value::Object(kv) if kv.iter().all(|(k,_)| keys.contains(&k.as_str())))
+}
+
+pub(super) fn origin(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("https://")?;
+    let host = rest.split(['/', '?', '#']).next()?;
+    if !template::uri(url)
+        || host.len() > 253
+        || host.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || label.starts_with("xn--")
+                || !label.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+    {
+        return None;
+    }
+    Some(&url[..8 + host.len()])
+}
+
+fn choices(v: &Value<'_>, group: &str) -> bool {
+    match (v.get("enum"), v.get(group)) {
+        (Some(Value::Array(options)), None) => {
+            !options.is_empty() && options.iter().all(|x| matches!(x, Value::Text(_)))
+        }
+        (None, Some(Value::Array(options))) => {
+            !options.is_empty()
+                && options.iter().all(|x| {
+                    only(x, &["const", "title"]) && x.text("const").is_some() && x.text("title").is_some()
+                })
+        }
+        _ => false,
+    }
+}
+
+fn field(v: &Value<'_>) -> bool {
+    if !v.optional_text("title") || !v.optional_text("description") {
+        return false;
+    }
+    match v.text("type") {
+        Some("boolean") => only(v, &["type", "title", "description", "default"]),
+        Some("integer" | "number") => only(v, &["type", "title", "description", "default", "minimum", "maximum"]),
+        Some("string") if v.get("enum").is_some() || v.get("oneOf").is_some() => {
+            only(v, &["type", "title", "description", "default", "enum", "oneOf"]) && choices(v, "oneOf")
+        }
+        Some("string") => {
+            only(v, &["type", "title", "description", "default", "minLength", "maxLength", "format"])
+                && v.optional_text("format")
+                && matches!(v.text("format"), None | Some("email" | "date" | "date-time" | "uri"))
+        }
+        Some("array") => {
+            only(v, &["type", "title", "description", "default", "minItems", "maxItems", "items"])
+                && v.get("items").is_some_and(|items| {
+                    only(items, &["type", "enum", "anyOf"])
+                        && items.text("type") == Some("string")
+                        && choices(items, "anyOf")
+                })
+        }
+        _ => false,
+    }
+}
+
+fn form(raw: &str, content: Option<&Value<'_>>) -> Option<()> {
+    let schema = json::decode(raw).ok()?;
+    if !only(&schema, &["$schema", "type", "properties", "required"]) || schema.text("type") != Some("object") {
+        return None;
+    }
+    let Value::Object(props) = schema.get("properties")? else {
+        return None;
+    };
+    if props.len() > 32 || props.iter().any(|(k, v)| k.is_empty() || k.len() > 128 || !field(v)) {
+        return None;
+    }
+    if let Some(Value::Array(names)) = schema.get("required") {
+        for name in names {
+            let Value::Text(key) = name else {
+                return None;
+            };
+            if !props.iter().any(|(k, _)| k == key) {
+                return None;
+            }
+        }
+    }
+    let plan = schema::compile(raw).ok()?;
+    if let Some(data) = content {
+        let Value::Object(fields) = data else {
+            return None;
+        };
+        if fields.iter().any(|(k, _)| !props.iter().any(|(name, _)| name == k)) || plan.check(data).is_err() {
+            return None;
+        }
+    }
+    Some(())
+}
+
+impl Challenge {
+    pub(super) fn encode(&self) -> Option<String> {
+        let (message, extra) = match self {
+            Self::Roots => return Some(r#"{"method":"roots/list"}"#.to_string()),
+            Self::Sample(text, max) => return crate::deprecated::sample(text, *max),
+            Self::Form(msg, raw) => {
+                form(raw, None)?;
+                (msg, format!(r#""mode":"form","requestedSchema":{}"#, raw))
+            }
+            Self::Url(msg, url) => {
+                origin(url)?;
+                (msg, format!(r#""mode":"url","url":{}"#, quote(url)))
+            }
+        };
+        if message.is_empty() || message.len() > 4096 {
+            return None;
+        }
+        Some(format!(r#"{{"method":"elicitation/create","params":{{"message":{},{}}}}}"#, quote(message), extra))
+    }
+
+    pub(super) fn parse(input: &Value<'_>, allowed: &[String]) -> Option<Self> {
+        if input.text("method") != Some("elicitation/create") { return crate::deprecated::parse(input); }
+        let p = input.get("params")?;
+        let msg = p.text("message")?.to_string();
+        let question = match p.text("mode").unwrap_or("form") {
+            "form" if p.get("url").is_none() => Self::Form(msg, p.get("requestedSchema")?.encode()),
+            "url" if p.get("requestedSchema").is_none() => {
+                let url = p.text("url")?;
+                let host = origin(url)?;
+                if !allowed.iter().any(|x| x == host) {
+                    return None;
+                }
+                Self::Url(msg, url.to_string())
+            }
+            _ => return None,
+        };
+        question.encode()?;
+        Some(question)
+    }
+
+    pub(super) fn answer(&self, value: &Value<'_>) -> Option<Decision> {
+        if matches!(self, Self::Roots) { return crate::deprecated::roots(value); }
+        if matches!(self, Self::Sample(..)) { return crate::deprecated::answer(value); }
+        if !only(value, &["action", "content"]) {
+            return None;
+        }
+        match (value.text("action")?, value.get("content")) {
+            ("cancel", None) => Some(Decision::Cancel),
+            ("decline", None) => Some(Decision::Decline),
+            ("accept", None) if matches!(self, Self::Url(..)) => Some(Decision::Opened),
+            ("accept", Some(data)) => {
+                let Self::Form(_, raw) = self else {
+                    return None;
+                };
+                form(raw, Some(data))?;
+                let Scalar::Object(fields) = schema::typed(data) else {
+                    return None;
+                };
+                Some(Decision::Submit(fields))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Decision {
+    pub(super) fn encode(&self, question: &Challenge) -> Option<String> {
+        let raw = match self {
+            Self::Roots(list) => {
+                if list.len() > 16 || list.iter().any(|s| s.len() > 4096) { return None; }
+                let items = list.iter().map(|s| format!(r#"{{"uri":{}}}"#, quote(s))).collect::<Vec<_>>().join(",");
+                format!(r#"{{"roots":[{}]}}"#, items)
+            }
+            Self::Sample(model, text) => format!(r#"{{"role":"assistant","model":{},"content":{{"type":"text","text":{}}}}}"#, quote(model), quote(text)),
+            Self::Submit(fields) => format!(r#"{{"action":"accept","content":{}}}"#, schema::encode(fields).ok()?),
+            Self::Opened => r#"{"action":"accept"}"#.to_string(),
+            Self::Cancel => r#"{"action":"cancel"}"#.to_string(),
+            Self::Decline => r#"{"action":"decline"}"#.to_string(),
+        };
+        question.answer(&json::decode(&raw).ok()?)?;
+        Some(raw)
+    }
+}

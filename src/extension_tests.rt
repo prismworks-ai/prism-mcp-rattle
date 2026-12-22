@@ -1,0 +1,153 @@
+//! Independently supplied query and deprecated-feature tests. Synthetic values only.
+#![dialect(Rust)]
+
+use crate::catalog::{self, Context};
+use crate::catalog_demo::{lookup, grant_until, INPUT, OUTPUT};
+use crate::client::{Client, Contract, Error, Reply};
+use crate::extensions::{Descriptor, Registry, Route};
+use crate::interactions::{Step, Challenge, Decision};
+use crate::primitive_demo::settings;
+use crate::server::Driver;
+
+const METHOD: &str = "org.example/labels/read";
+const GOOD: &str = r#"{"key":"public"}"#;
+const PLAN: &str = r#"{"type":"object","properties":{"key":{"type":"string"}},"required":["key"],"additionalProperties":false}"#;
+
+fn labels() -> Descriptor {
+    Descriptor {
+        id: "org.example/labels",
+        protocol: "2026-07-28",
+        revision: Some("1"),
+        dependencies: vec![],
+        routes: vec![Route {
+            method: METHOD, action: "labels.read", input: PLAN, output: PLAN, limit: 256, example: (GOOD, GOOD),
+            authorize: |ctx, action, input| ctx.subject == 42 && action == "labels.read" && input == GOOD,
+            handler: Some(|_, input| {
+                assert_eq!(input, GOOD);
+                Ok(input.to_string())
+            }),
+        }],
+    }
+}
+
+fn rejected() {
+    assert!(Registry::freeze(vec![labels(), labels()]).is_err());
+    let mut invalid = labels();
+    invalid.routes[0].method = "tools/call";
+    assert!(Registry::freeze(vec![invalid]).is_err());
+    let mut invalid = labels();
+    invalid.dependencies.push(invalid.id);
+    assert!(Registry::freeze(vec![invalid]).is_err());
+    let mut invalid = labels();
+    invalid.routes[0].example.1 = "{}";
+    assert!(Registry::freeze(vec![invalid]).is_err());
+    let mut dep = labels();
+    dep.id = "org.example/base";
+    dep.routes[0].method = "org.example/base/read";
+    let mut child = labels();
+    child.dependencies.push(dep.id);
+    assert!(Registry::freeze(vec![child, dep]).is_ok());
+    let mut invalid = labels();
+    invalid.protocol = "2025-11-25";
+    assert!(Registry::freeze(vec![invalid]).is_err());
+}
+
+fn exchange(driver: &mut Driver<'_>, client: &mut Client) -> Result<Reply, Error> {
+    let frame = client.take_frame().unwrap();
+    let result = driver.receive(&frame).unwrap().or_else(|| driver.step().unwrap()).unwrap();
+    client.receive(&result).unwrap().unwrap().result
+}
+
+fn queries() {
+    let catalog = catalog::freeze(1, vec![lookup()], |c| grant_until(c, c.context.deadline)).unwrap();
+    let driver = Driver::new(&catalog, settings()).unwrap();
+    let registry = Registry::freeze(vec![labels()]).unwrap();
+    let mut driver = driver.with_extensions(registry).unwrap();
+    let client = Client::new();
+    let mut client = client.with_extensions(Registry::freeze(vec![labels()]).unwrap()).unwrap();
+    assert_eq!(client.extension(METHOD, GOOD, 5000), Err(Error::Unsupported));
+    client.discover(5000).unwrap();
+    assert!(matches!(exchange(&mut driver, &mut client), Ok(Reply::Discovered)));
+    assert!(client.extension(METHOD, "{}", 5000).is_err());
+    let id = client.extension(METHOD, GOOD, 5000).unwrap();
+    let request = client.take_frame().unwrap();
+    let result = driver.receive(&request).unwrap().unwrap();
+    let wrong = result.replace(r#""id":2"#, r#""id":"2""#);
+    assert!(client.receive(&wrong).unwrap().is_none());
+    let event = client.receive(&result).unwrap().unwrap();
+    assert_eq!(event.id,id);
+    assert!(matches!(event.result, Ok(Reply::Extension(s)) if s == GOOD));
+    let missing = request.replace(r#""revision":"1""#, r#""revision":"2""#);
+    let response = driver.receive(&missing).unwrap().unwrap();
+    assert!(response.contains("-32021") && crate::json::decode(&response).is_ok());
+    client.extension(METHOD, r#"{"key":"private"}"#, 5000).unwrap();
+    assert!(matches!(exchange(&mut driver, &mut client), Err(Error::Protocol(-32602))));
+    client.extension(METHOD, GOOD, 5000).unwrap();
+    let bad = driver.receive(&client.take_frame().unwrap()).unwrap().unwrap().replace(GOOD, "{}");
+    assert!(matches!(client.receive(&bad).unwrap().unwrap().result, Err(Error::Output(_))));
+    client.invalidate();
+    assert!(client.extension(METHOD, GOOD, 5000).is_err());
+    let mut off = Driver::new(&catalog, settings()).unwrap();
+    assert!(off.receive(&request).unwrap().unwrap().contains("-32601"));
+    client.discover(5000).unwrap();
+    let plain = off.receive(&client.take_frame().unwrap()).unwrap().unwrap();
+    assert!(!plain.contains("extensions") && !plain.contains("logging"));
+    client.receive(&plain).unwrap();
+    assert!(client.extension(METHOD, GOOD, 5000).is_err());
+}
+
+fn review(ctx: &Context, _: &str, _: &str) -> Step {
+    if ctx.inputs.is_empty() {
+        Step::Ask(vec![("workspace".to_string(), Challenge::Roots),
+                       ("summary".to_string(), Challenge::Sample("Summarize?".to_string(), 24))])
+    } else {
+        assert_eq!(ctx.inputs.len(),2);
+        Step::Proceed
+    }
+}
+
+fn compatibility() {
+    let catalog = catalog::freeze(1, vec![lookup()], |c| grant_until(c, c.context.deadline)).unwrap();
+    let driver = Driver::new(&catalog, settings()).unwrap().with_interactions(review).unwrap();
+    let mut driver = driver.with_deprecated(true, true, true).unwrap();
+    let tool = Contract::compile("stock.lookup", INPUT, Some(OUTPUT)).unwrap();
+    let mut plain = Client::new();
+    plain.call_json(&tool, r#"{"sku":"A17"}"#, 5000, false).unwrap();
+    assert!(matches!(exchange(&mut driver, &mut plain), Err(Error::Protocol(-32021))));
+    let client = Client::new();
+    let mut client = client.with_deprecated(true, true, Some("info")).unwrap();
+    let id = client.call_json(&tool, r#"{"sku":"A17"}"#, 5000, false).unwrap();
+    let Reply::Input(q) = exchange(&mut driver, &mut client).unwrap() else { panic!("no input"); };
+    assert!(matches!(q[0].1, Challenge::Roots));
+    assert!(matches!(q[1].1, Challenge::Sample(_,24)));
+    let answers = |root: &str| vec![
+        (q[0].0.clone(), Decision::Roots(vec![root.to_string()])),
+        (q[1].0.clone(), Decision::Sample("reviewed".to_string(),"Sample".to_string()))];
+    assert!(client.respond(id, answers("https://example.invalid")).is_err());
+    client.respond(id, answers("file:///example")).unwrap();
+    let log = driver.receive(&client.take_frame().unwrap()).unwrap().unwrap();
+    for _ in 0..10 { assert!(client.receive(&log).unwrap().is_none()); }
+    let logs = client.drain_logs();
+    assert_eq!(logs.len(),8);
+    assert!(plain.receive(&log).unwrap().is_none() && plain.drain_logs().is_empty());
+    let done = driver.step().unwrap().unwrap();
+    assert!(matches!(client.receive(&done).unwrap().unwrap().result, Ok(Reply::Output(_))));
+}
+
+pub(super) fn serve(legacy_inputs: bool) {
+    let catalog = catalog::freeze(1, vec![lookup()], |c| grant_until(c, c.context.deadline)).unwrap();
+    let driver = Driver::new(&catalog, settings()).unwrap();
+    let driver = if legacy_inputs {
+        driver.with_interactions(review).unwrap().with_deprecated(true, true, true).unwrap()
+    } else {
+        driver.with_extensions(Registry::freeze(vec![labels()]).unwrap()).unwrap()
+    };
+    if driver.serve_stdio().is_err() { std::process::exit(1); }
+}
+
+pub(super) fn check() {
+    rejected();
+    queries();
+    compatibility();
+    println!("extensions: ok");
+}

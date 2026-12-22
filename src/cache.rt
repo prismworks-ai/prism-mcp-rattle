@@ -1,0 +1,209 @@
+//! Per-client cache. Keep original checked frames so hits reconstruct owned
+//! contracts through the same decoder as network responses.
+#![dialect(Rust)]
+
+use crate::client::{Error, Query};
+use crate::json::Value;
+
+impl Query {
+    pub(super) fn method(&self) -> &'static str {
+        match self {
+            Self::Discover => "server/discover",
+            Self::Read(_) => "resources/read",
+            Self::Tools(_) => "tools/list",
+            Self::Resources(_) => "resources/list",
+            Self::Templates(_) => "resources/templates/list",
+            Self::Prompts(_) => "prompts/list",
+        }
+    }
+
+    pub(super) fn list(&self) -> bool {
+        !matches!(self, Self::Read(_) | Self::Discover)
+    }
+
+    pub(super) fn cursor(&self) -> Option<&str> {
+        match self {
+            Self::Tools(c) | Self::Resources(c) | Self::Templates(c) | Self::Prompts(c) => c.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn related(&self, other: &Self) -> bool {
+        if self.list() {
+            self.method() == other.method()
+        } else {
+            self == other
+        }
+    }
+
+    pub(super) fn affected(&self, notification: &str) -> bool {
+        match notification {
+            "notifications/tools/list_changed" => matches!(self, Self::Tools(_)),
+            "notifications/prompts/list_changed" => matches!(self, Self::Prompts(_)),
+            "notifications/resources/list_changed" => {
+                matches!(self, Self::Read(_) | Self::Resources(_) | Self::Templates(_))
+            }
+            // A sub-resource can change its parent. Avoid guessing URI hierarchy.
+            "notifications/resources/updated" => matches!(self, Self::Read(_)),
+            _ => false,
+        }
+    }
+}
+
+struct Entry {
+    query: Query,
+    until: u64,
+    request: String,
+    response: String,
+}
+
+struct Chain {
+    method: &'static str,
+    public: bool,
+    cursors: Vec<(String, usize)>,
+    names: Vec<String>,
+}
+
+pub(super) struct Cache {
+    entries: Vec<Entry>,
+    chains: Vec<Chain>,
+}
+
+impl Cache {
+    pub(super) fn new() -> Self {
+        Self { entries: Vec::new(), chains: Vec::new() }
+    }
+
+    pub(super) fn forget(&mut self, query: &Query) {
+        self.entries.retain(|e| !query.related(&e.query));
+        self.chains.retain(|c| c.method != query.method());
+    }
+
+    pub(super) fn notify(&mut self, method: &str) {
+        self.entries.retain(|e| !e.query.affected(method));
+        for q in [Query::Tools(None), Query::Resources(None), Query::Templates(None), Query::Prompts(None)] {
+            if q.affected(method) {
+                self.forget(&q);
+            }
+        }
+    }
+
+    pub(super) fn hit(&mut self, query: &Query, now: u64) -> Option<(&str, &str)> {
+        self.entries.retain(|e| e.until > now);
+        let entry = self.entries.iter().find(|e| &e.query == query)?;
+        Some((&entry.request, &entry.response))
+    }
+
+    pub(super) fn check(&self, query: &Query) -> Result<(), Error> {
+        if let Some(cursor) = query.cursor() {
+            if !self
+                .chains
+                .iter()
+                .any(|c| c.method == query.method() && c.cursors.iter().any(|(s, _)| s == cursor))
+            {
+                return Err(Error::Input("cursor"));
+            }
+        }
+        Ok(())
+    }
+
+    // A refresh of a stale intermediate page must drop its entire suffix.
+    // Keep only the identities already seen before the requested page.
+    pub(super) fn resume(&mut self, query: &Query) {
+        let chain = self.chains.iter_mut().find(|c| c.method == query.method()).unwrap();
+        let index = chain.cursors.iter().position(|(s, _)| Some(s.as_str()) == query.cursor()).unwrap();
+        chain.names.truncate(chain.cursors[index].1);
+        chain.cursors.truncate(index + 1);
+        self.entries.retain(|e| {
+            !query.related(&e.query)
+                || e.query.cursor().is_none()
+                || chain.cursors[..index].iter().any(|(s, _)| Some(s.as_str()) == e.query.cursor())
+        });
+    }
+
+    fn page(&mut self, query: &Query, result: &Value<'_>) -> Result<(), Error> {
+        let (key, identity) = match query {
+            Query::Tools(_) => ("tools", "name"),
+            Query::Resources(_) => ("resources", "uri"),
+            Query::Templates(_) => ("resourceTemplates", "uriTemplate"),
+            Query::Prompts(_) => ("prompts", "name"),
+            _ => return Ok(()),
+        };
+        let public = result.text("cacheScope") == Some("public");
+        let next = result.text("nextCursor");
+        if query.cursor().is_none() {
+            if next.is_none() {
+                return Ok(());
+            }
+            self.chains.push(Chain { method: query.method(), public, cursors: Vec::new(), names: Vec::new() });
+        }
+        let chain = self.chains.iter_mut().find(|c| c.method == query.method()).ok_or(Error::Malformed)?;
+        if public != chain.public || chain.cursors.last().map(|(s, _)| s.as_str()) != query.cursor() {
+            return Err(Error::Malformed);
+        }
+        let Some(Value::Array(items)) = result.get(key) else {
+            return Err(Error::Malformed);
+        };
+        for item in items {
+            let name = item.text(identity).ok_or(Error::Malformed)?;
+            if chain.names.iter().any(|s| s == name) {
+                return Err(Error::Malformed);
+            }
+            if chain.names.len() >= 4096 {
+                return Err(Error::Unsupported);
+            }
+            chain.names.push(name.to_string());
+        }
+        if let Some(cursor) = next {
+            if chain.cursors.iter().any(|(s, _)| s == cursor) {
+                return Err(Error::Malformed);
+            }
+            chain.cursors.push((cursor.to_string(), chain.names.len()));
+            if chain.cursors.len() >= 64
+                || chain.cursors.iter().map(|(s, _)| s).chain(&chain.names).map(String::len).sum::<usize>()
+                    > crate::MAX_MESSAGE_BYTES
+            {
+                return Err(Error::Unsupported);
+            }
+        } else if let Some((_, prefix)) = chain.cursors.last() {
+            chain.names.truncate(*prefix);
+        }
+        Ok(())
+    }
+
+    pub(super) fn accept(
+        &mut self,
+        query: &Query,
+        result: &Value<'_>,
+        received: u64,
+        save: bool,
+        request: &str,
+        response: &str,
+    ) -> Result<(), Error> {
+        self.page(query, result)?;
+        if !save {
+            return Ok(());
+        }
+        let ttl = match result.get("ttlMs") {
+            Some(Value::Number(raw)) => raw.parse::<u64>().unwrap_or(0).min(86_400_000),
+            _ => 0,
+        };
+        if ttl == 0 {
+            return Ok(());
+        }
+        let bytes = request.len() + response.len();
+        while self.entries.len() >= 64
+            || bytes + self.entries.iter().map(|e| e.request.len() + e.response.len()).sum::<usize>()
+                > 4 * crate::MAX_MESSAGE_BYTES
+        {
+            self.entries.remove(0);
+        }
+        self.entries.push(Entry {
+            query: query.clone(),
+            until: received.saturating_add(ttl),
+            request: request.to_string(),
+            response: response.to_string(),
+        });
+        Ok(())
+    }
+}

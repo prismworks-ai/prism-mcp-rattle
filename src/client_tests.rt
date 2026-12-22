@@ -1,0 +1,130 @@
+//! Adversarial inputs for the transport-independent driver.
+#![dialect(Rust)]
+
+use crate::client::{Client, Contract, Error, Reply};
+use crate::catalog_demo::{INPUT, OUTPUT};
+
+const ARG: &str = r#"{"sku":"A17"}"#;
+const OK: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","content":[],"structuredContent":{"units":7}}}"#;
+const PROGRESS: &str = r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"p-1","progress":0.25,"total":2}}"#;
+
+fn correlation(tool: &Contract) {
+    let mut client = Client::new();
+    let echo = Contract::compile("echo", INPUT, Some(INPUT)).unwrap();
+    for bad in [r#"{}"#, r#"{"sku":1}"#, r#"{"sku":"A","sku":"B"}"#] {
+        assert!(matches!(client.call_json(tool, bad, 1000, true), Err(Error::Input(_))));
+    }
+    assert!(client.take_frame().is_none());
+    assert_eq!(client.call_json(tool, ARG, 5000, true), Ok(1));
+    assert_eq!(client.call_json(&echo, ARG, 5000, false), Ok(2));
+    assert!(client.receive(OK).unwrap().is_none());
+    let frame = client.take_frame().unwrap();
+    assert!(frame.contains(r#""progressToken":"p-1""#));
+    assert!(!client.take_frame().unwrap().contains("progressToken"));
+    assert!(client.receive(&OK.replace(":1,", ":\"1\",")).unwrap().is_none());
+    assert!(client.receive(&PROGRESS.replace("p-1", "p-2")).unwrap().is_none());
+    let update = client.receive(PROGRESS).unwrap().unwrap();
+    assert_eq!(update.id, 1);
+    let Ok(Reply::Progress(n, Some(total), None)) = update.result else { panic!("missing progress"); };
+    assert_eq!(n, 0.25);
+    assert_eq!(total, 2.0);
+    for n in ["0.1", "0.25", "1e400", "null"] {
+        assert!(client.receive(&PROGRESS.replace("0.25", n)).unwrap().is_none());
+    }
+    let other = OK.replace(":1,", ":2,");
+    let event = client.receive(&other).unwrap().unwrap();
+    assert_eq!(event.id, 2);
+    assert!(matches!(event.result, Err(Error::Output(_))));
+    assert!(client.receive(&other).unwrap().is_none());
+    let event = client.receive(OK).unwrap().unwrap();
+    assert_eq!(event.id, 1);
+    assert!(matches!(event.result, Ok(Reply::Output(_))));
+    assert!(client.receive(PROGRESS).unwrap().is_none());
+    assert!(client.receive(OK).unwrap().is_none());
+    assert!(client.close().is_empty());
+}
+
+fn outcome(tool: &Contract, result: &str) -> Result<Reply, Error> {
+    let mut client = Client::new();
+    client.call_json(tool, ARG, 5000, false).unwrap();
+    client.take_frame().unwrap();
+    client.receive(result).unwrap().unwrap().result
+}
+
+fn validation(tool: &Contract) {
+    let prices = Contract::compile("prices", INPUT, Some(r#"{"type":"array","items":{"multipleOf":0.01}}"#)).unwrap();
+    let result = OK.replace(r#"{"units":7}"#, "[1.23,null]");
+    assert!(matches!(outcome(&prices, &result), Ok(Reply::Value(crate::catalog::Scalar::Array(v))) if v.len()==2));
+    assert!(matches!(outcome(&prices, &result.replace("1.23","1.231")), Err(Error::Output(_))));
+    assert!(Contract::compile("prices", INPUT, Some("true")).is_err());
+    assert!(matches!(outcome(tool, &OK.replace("structuredContent", "other")), Err(Error::Output("missing"))));
+    assert!(matches!(outcome(tool, &OK.replace(":7", ":-1")), Err(Error::Output(_))));
+    assert!(matches!(outcome(tool, &OK.replace("complete", "surprise")), Err(Error::Malformed)));
+    let text = r#"{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","content":[{"type":"text","text":"hello"}]}}"#;
+    let unstructured = Contract::compile("echo", INPUT, None).unwrap();
+    assert!(matches!(outcome(&unstructured, text), Ok(Reply::Text(t)) if t == vec!["hello"]));
+    let failure = text.replace(r#""content""#, r#""isError":true,"content""#);
+    assert!(matches!(outcome(tool, &failure), Ok(Reply::ToolError(_))));
+    assert!(matches!(outcome(tool, r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"no"}}"#),
+        Err(Error::Protocol(-32602))));
+    let mut client = Client::new();
+    client.discover(5000).unwrap();
+    client.take_frame().unwrap();
+    let wrong = r#"{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","cacheScope":"private","ttlMs":0,"capabilities":{"tools":{}},"supportedVersions":["old"]}}"#;
+    assert!(matches!(client.receive(wrong).unwrap().unwrap().result, Err(Error::Unsupported)));
+    let entry = format!(r#"{{"name":"example","inputSchema":{}}}"#, INPUT);
+    let listing = format!(r#"{{"jsonrpc":"2.0","id":2,"result":{{"resultType":"complete","cacheScope":"private","ttlMs":0,"tools":[{},{}]}}}}"#, entry, entry);
+    client.list(5000).unwrap();
+    client.take_frame().unwrap();
+    assert!(matches!(client.receive(&listing).unwrap().unwrap().result, Err(Error::Malformed)));
+    let unsupported = listing.replace(":2,", ":3,").replace("minLength", "unknown");
+    client.list(5000).unwrap();
+    client.take_frame().unwrap();
+    assert!(matches!(client.receive(&unsupported).unwrap().unwrap().result, Err(Error::Schema(_))));
+}
+
+fn lifecycle() {
+    let mut client = Client::new();
+    assert_eq!(client.list(0), Err(Error::Input("timeout")));
+    let id = client.discover(5000).unwrap();
+    client.take_frame().unwrap();
+    assert!(client.cancel(id).unwrap());
+    assert!(!client.cancel(id).unwrap());
+    assert!(client.take_frame().unwrap().contains(r#""requestId":1"#));
+    assert!(client.receive(OK).unwrap().is_none());
+    let queued = client.list(5000).unwrap();
+    assert!(client.cancel(queued).unwrap());
+    assert!(client.take_frame().is_none());
+    let id = client.list(2).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let event = client.expire().unwrap().unwrap();
+    assert_eq!(event.id, id);
+    assert!(matches!(event.result, Err(Error::Timeout)));
+    assert!(client.take_frame().is_none());
+    let timed = client.list(50).unwrap();
+    client.take_frame().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(65));
+    let late = OK.replace(":1,", &format!(":{},", timed));
+    let event = client.receive(&late).unwrap().unwrap();
+    assert_eq!(event.id, timed);
+    assert!(matches!(event.result, Err(Error::Timeout)));
+    assert!(client.take_frame().unwrap().contains("notifications/cancelled"));
+    assert!(client.receive(&late).unwrap().is_none());
+    let mut ids = Vec::new();
+    for _ in 0..8 { ids.push(client.list(5000).unwrap()); }
+    assert_eq!(client.list(5000), Err(Error::Busy));
+    assert!(matches!(client.receive("["), Err(Error::Malformed)));
+    assert!(client.take_frame().is_none());
+    assert_eq!(client.close(), ids);
+    assert!(client.close().is_empty());
+    assert_eq!(client.discover(5000), Err(Error::Closed));
+}
+
+pub(super) fn check() {
+    let tool = Contract::compile("stock.lookup", INPUT, Some(OUTPUT)).unwrap();
+    assert_eq!(tool.name(), "stock.lookup");
+    assert_eq!(tool.schemas(), (INPUT, Some(OUTPUT)));
+    correlation(&tool);
+    validation(&tool);
+    lifecycle();
+}

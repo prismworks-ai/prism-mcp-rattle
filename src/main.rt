@@ -1,0 +1,156 @@
+//! Synthetic contract tests and a line-oriented JSON test probe. Use --stdio for the stock server.
+#![dialect(Rust)]
+
+mod client;
+mod deprecated;
+mod extensions;
+mod extension_tests;
+mod client_io;
+mod client_demo;
+mod client_tests;
+mod server;
+mod server_demo;
+mod replies;
+mod stdio;
+mod catalog;
+mod catalog_demo;
+mod catalog_tests;
+mod decimal;
+mod pattern;
+mod unicode_classes;
+mod schema_uri;
+mod schema_rules;
+mod schema_eval;
+mod schema;
+mod schema_tests;
+mod envelope;
+mod metadata;
+mod protocol;
+mod interactions;
+mod rounds;
+mod streams;
+mod interaction_tests;
+mod paging;
+mod cache;
+mod template;
+mod primitive_wire;
+mod primitive_service;
+mod primitives;
+mod primitive_demo;
+mod paging_tests;
+mod response;
+mod framing;
+mod probe;
+mod json;
+mod stock;
+mod testing;
+mod wire;
+
+// One budget for the line reader and direct JSON decoder.
+use json::MAX_MESSAGE_BYTES;
+
+fn check_stock() {
+    assert!(stock::permits_stock(true, true, 1, true, 3));
+    assert!(!stock::permits_stock(true, false, 1, true, 3));
+
+    let args = [("sku", Some("A17"))];
+    let grant = Some((7, "A17"));
+    assert_eq!(stock::decide_stock(Some(7), "stock.lookup", &args, grant), grant);
+    assert_eq!(stock::decide_stock(Some(8), "stock.lookup", &args, grant), None);
+
+    let name = "stock.lookup";
+    let key = Some(7);
+    assert_eq!(stock::decide_stock(None, name, &args, grant), None);
+    assert_eq!(stock::decide_stock(key, name, &args, None), None);
+    assert_eq!(stock::decide_stock(key, name, &args, Some((7, "A18"))), None);
+    assert_eq!(stock::decide_stock(key, "stock.missing", &args, grant), None);
+    assert_eq!(stock::decide_stock(key, "stock.lookup\0", &args, grant), None);
+    assert_eq!(stock::decide_stock(key, name, &[], grant), None);
+    assert_eq!(stock::decide_stock(key, name, &[("sku", None)], grant), None);
+    assert_eq!(stock::decide_stock(key, name, &[("SKU", Some("A17"))], grant), None);
+    assert_eq!(stock::decide_stock(key, name, &[args[0], args[0]], grant), None);
+    assert_eq!(stock::decide_stock(key, name, &[args[0], ("extra", None)], grant), None);
+
+    // Match the grant to each test input so only the length rule can reject it.
+    for text in ["", "A", "猫", "🦉", "e\u{301}"] {
+        for size in [1, 16, 17, 32, 33, 129] {
+            let value = text.repeat(size);
+            let candidate = [("sku", Some(value.as_str()))];
+            let allowed = Some((u64::MAX, value.as_str()));
+            let expected = if (1..=32).contains(&value.chars().count()) { allowed } else { None };
+            assert_eq!(stock::decide_stock(Some(u64::MAX), name, &candidate, allowed), expected);
+        }
+    }
+    let decomposed = [("sku", Some("e\u{301}"))];
+    assert_eq!(stock::decide_stock(key, name, &decomposed, Some((7, "é"))), None);
+}
+
+// Independent examples for the generated request descriptors. No wire I/O.
+fn check_wire() {
+    use wire::Method;
+    assert_eq!(wire::REVISION, "2026-07-28");
+    let discover = wire::describe("server/discover").unwrap();
+    assert_eq!(discover.method, Method::Discover);
+    assert_eq!(discover.required, &["_meta"]);
+    assert!(discover.optional.is_empty());
+    assert_eq!(discover.results, &["DiscoverResult"]);
+
+    let list = wire::describe("tools/list").unwrap();
+    assert_eq!(list.method, Method::ListTools);
+    assert_eq!(list.required, &["_meta"]);
+    assert_eq!(list.optional, &["cursor"]);
+    assert_eq!(list.results, &["ListToolsResult"]);
+
+    let call = wire::describe("tools/call").unwrap();
+    assert_eq!(call.method, Method::CallTool);
+    assert_eq!(call.required, &["_meta", "name"]);
+    assert_eq!(call.optional, &["inputResponses", "requestState", "arguments"]);
+    assert_eq!(call.results, &["CallToolResult", "InputRequiredResult"]);
+    for label in ["resources/list","resources/templates/list","resources/read","prompts/list","prompts/get","completion/complete","subscriptions/listen"] {
+        assert!(wire::describe(label).is_some());
+    }
+    for other in ["", "tools/Call", "tools/call\0", "roots/list", "notifications/cancelled"] {
+        assert!(wire::describe(other).is_none());
+    }
+}
+
+fn main() {
+    match std::env::args().nth(1).as_deref() {
+        Some("--stdio-extensions") => return extension_tests::serve(false),
+        Some("--stdio-deprecated") => return extension_tests::serve(true),
+        Some("--client-interactions") => return interaction_tests::client(),
+        Some("--stdio-interactions") => return interaction_tests::server(),
+        Some(mode @ ("--stdio" | "--stdio-test" | "--stdio-hidden" | "--stdio-wait" | "--stdio-peer")) =>
+            return server_demo::run(mode),
+        Some(mode @ ("--client" | "--client-cancel" | "--client-eof" | "--client-timeout"
+                     | "--client-peer-direct" | "--client-peer-discovery-first")) =>
+            return client_demo::run(mode),
+        Some("--draft") => return schema_tests::probe(),
+        Some("--probe") => return probe::run(false),
+        Some("--protocol") => return probe::run(true),
+        _ => {}
+    }
+    let full = format!("\"{}\"", "x".repeat(MAX_MESSAGE_BYTES - 2));
+    assert_eq!(json::decode(&full).unwrap().encode(), full);
+    let over = full + " ";
+    assert!(matches!(json::decode(&over), Err(json::Failure { problem: json::Problem::Size, .. })));
+    extension_tests::check();
+    primitive_demo::check();
+    interaction_tests::check();
+    paging_tests::check();
+    println!("primitives: ok");
+    schema_tests::check();
+    client_tests::check();
+    println!("client: ok");
+    catalog_demo::tutorial();
+    catalog_tests::check();
+    println!("catalog: ok");
+    server_demo::check();
+    println!("server: ok");
+    check_wire();
+    println!("wire: ok");
+    framing::check_framing();
+    println!("framing: ok");
+    check_stock();
+    println!("stock: ok");
+}

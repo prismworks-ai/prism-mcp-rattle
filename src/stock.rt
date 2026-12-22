@@ -1,0 +1,122 @@
+//! Admission rules for the stock.lookup example.
+#![dialect(Rattle)]
+
+/// Decide whether the decoded facts allow a stock lookup.
+///
+/// # Arguments
+/// registered means the supplied name matched the frozen stock entry.
+/// permitted is the host's decision for this candidate. fields counts all
+/// argument properties. string_sku means the sku property holds a string.
+/// codepoints is its length in Unicode scalar values.
+///
+/// # Returns
+/// True exactly when the tool is present, allowed and has one valid SKU.
+///
+/// # Errors
+/// Returns false for any failed condition. No effects or error messages.
+///
+/// # MCP
+/// 2026-07-28 tools/call
+///
+/// # Verification
+/// V1a covers the decision over supplied facts. The decoder, catalog,
+/// authorization source and execution of the handler remain outside it.
+///
+/// # Example
+/// assert!(stock::permits_stock(true, true, 1, true, 3));
+/// assert!(!stock::permits_stock(true, false, 1, true, 3));
+#[total]
+pub fn permits_stock(
+    registered: bool,
+    permitted: bool,
+    fields: usize,
+    string_sku: bool,
+    codepoints: usize,
+) -> bool
+    ensures { result ≡ true ↔ (registered ≡ true × permitted ≡ true × fields ≡ 1 × string_sku ≡ true × 0 < codepoints × codepoints ≤ 32) }
+{
+    registered && permitted && fields == 1 && string_sku && codepoints > 0 && codepoints <= 32
+}
+
+ghost { from Rattle.core.specs.Text.Characters use characters_of };
+ghost { from native.List use get_elem? };
+
+/// Resolve stock.lookup and return the exact key and borrowed SKU approved by the host.
+///
+/// # Arguments
+/// catalog is the immutable stock entry key, or None when the tool is absent.
+/// name is the decoded tool name. arguments preserves every property, including
+/// duplicates. Some(text) represents a JSON string and None any other value.
+/// grant is the trusted host's approval for this key and SKU, or None to deny.
+///
+/// # Returns
+/// Some((key, sku)) for an admitted candidate. The SKU borrows the input string.
+///
+/// # Errors
+/// None rejects the request without effects. Callers must never treat it as approval.
+///
+/// # MCP
+/// 2026-07-28 tools/call
+///
+/// # Verification
+/// V1 checks the returned pair against the catalog, arguments and grant.
+/// The byte lists below spell stock.lookup and sku in UTF-8. Policy issuance,
+/// decoding and handler execution remain outside this decision.
+///
+/// # Example
+/// let args = [("sku", Some("A17"))];
+/// let grant = Some((7, "A17"));
+/// assert_eq!(stock::decide_stock(Some(7), "stock.lookup", &args, grant), grant);
+/// assert_eq!(stock::decide_stock(Some(8), "stock.lookup", &args, grant), None);
+#[total]
+pub fn decide_stock<'a>(
+    catalog: Option<u64>,
+    name: &str,
+    arguments: &[(&str, Option<&'a str>)],
+    grant: Option<(u64, &str)>,
+) -> Option<(u64, &'a str)>
+    ensures {
+        elim result [
+          None ↦ ⊤
+        | Some it ↦ catalog ≡ Some it.0
+          × (elim grant [ None ↦ ⊥ | Some g ↦ g.0 ≡ it.0 × g.1.now ≡ it.1.now ])
+          × name.now ≡ [ 115, 116, 111, 99, 107, 46, 108, 111, 111, 107, 117, 112 ]
+          × length arguments.now ≡ 1
+          × 0 < length (characters_of it.1.now) × length (characters_of it.1.now) ≤ 32
+          × (elim (get_elem? arguments.now 0) [
+               None ↦ ⊥
+             | Some entry ↦ entry.0.now ≡ [ 115, 107, 117 ] × entry.1 ≡ Some it.1 ])
+        ]
+    }
+{
+    let Some(key) = catalog else { return None; };
+    let Some((field, Some(sku))) = arguments.first() else { return None; };
+    let Some((granted_key, granted_sku)) = grant else { return None; };
+    // A valid SKU needs at most four UTF-8 bytes per scalar. Bound counting work.
+    if sku.len() > 128 { return None; }
+    if !permits_stock(
+        name == "stock.lookup",
+        key == granted_key,
+        arguments.len(),
+        *field == "sku",
+        scalar_count(*sku),
+    ) {
+        return None;
+    }
+    if !same_sku(*sku, granted_sku) { return None; }
+    Some((key, *sku))
+}
+
+#[total]
+fn scalar_count(text: &str) -> usize
+    ensures { result ≡ length (characters_of text.now) }
+{
+    text.chars().count()
+}
+
+#[total]
+fn same_sku(a: &str, b: &str) -> bool
+    ensures { result ≡ true → a.now ≡ b.now }
+{
+    a == b
+}

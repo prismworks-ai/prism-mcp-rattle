@@ -1,0 +1,18 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library")
+
+rattle_library(
+    name = "prism_mcp_rattle",
+    deps = ["@rattle//library/std"],
+)
+
+# Upstream derives the AnTT crate name from the part before the first dot.
+# Both targets must use the same namespace for proofs/Lib.antt.
+rattle_binary(
+    name = "prism_mcp_rattle.example",
+    deps = ["@rattle//library/std"],
+)
+
+alias(
+    name = "stock_example",
+    actual = ":prism_mcp_rattle.example",
+)

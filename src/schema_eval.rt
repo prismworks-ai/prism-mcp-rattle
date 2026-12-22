@@ -1,0 +1,288 @@
+//! Collect successful annotations per instance location, then apply unevaluated*.
+#![dialect(Rust)]
+
+use crate::decimal::Decimal;
+use crate::json::Value;
+use crate::schema_rules::{key, Program, Rule};
+use std::collections::BTreeSet;
+
+type Verdict = Result<Vec<bool>, &'static str>;
+
+struct Run<'a> {
+    plan: &'a Program,
+    stack: Vec<usize>,
+    budget: usize,
+}
+
+fn merge(into: &mut [bool], other: Vec<bool>) {
+    for (i, seen) in other.iter().enumerate() {
+        if *seen {
+            into[i] = true;
+        }
+    }
+}
+
+fn kind(name: &str, value: &Value<'_>) -> Result<bool, &'static str> {
+    Ok(match (value, name) {
+        (Value::Null, "null")
+        | (Value::Bool(_), "boolean")
+        | (Value::Number(_), "number")
+        | (Value::Object(_), "object")
+        | (Value::Array(_), "array")
+        | (Value::Text(_), "string") => true,
+        (Value::Number(n), "integer") => Decimal::parse(n).ok_or("limit")?.integer(),
+        _ => false,
+    })
+}
+
+impl Program {
+    pub(super) fn check(&self, v: &Value<'_>) -> Result<(), &'static str> {
+        Run { plan: self, stack: Vec::new(), budget: 8000000 }.eval(0, v)?;
+        Ok(())
+    }
+}
+
+impl<'a> Run<'a> {
+    fn charge(&mut self, n: usize) -> Result<(), &'static str> {
+        self.budget = self.budget.checked_sub(n).ok_or("limit")?;
+        Ok(())
+    }
+
+    fn eval(&mut self, index: usize, v: &Value<'_>) -> Verdict {
+        if self.stack.len() >= 128 {
+            return Err("limit");
+        }
+        self.stack.push(self.plan.nodes[index].resource);
+        let result = self.visit(index, v);
+        self.stack.pop();
+        result
+    }
+
+    // Exhaustion is never a negative match, including inside not and if.
+    fn trial(&mut self, index: usize, v: &Value<'_>) -> Result<Option<Vec<bool>>, &'static str> {
+        match self.eval(index, v) {
+            Ok(marks) => Ok(Some(marks)),
+            Err("limit") => Err("limit"),
+            Err(_) => Ok(None),
+        }
+    }
+
+    fn visit(&mut self, index: usize, v: &Value<'_>) -> Verdict {
+        let plan = self.plan;
+        let node = &plan.nodes[index];
+        let width = match v {
+            Value::Object(o) => o.len(),
+            Value::Array(a) => a.len(),
+            _ => 0,
+        };
+        self.charge(32 + width)?;
+        let mut marks = vec![false; width];
+        for rule in &node.rules {
+            self.charge(1)?;
+            match rule {
+                Rule::Reject => return Err("false"),
+                Rule::Type(types) => {
+                    let mut found = false;
+                    for name in types {
+                        if kind(name, v)? {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found {
+                        return Err("type");
+                    }
+                }
+                Rule::Choices(values) => {
+                    if !values.contains(&key(v, &mut self.budget)?) {
+                        return Err("choice");
+                    }
+                }
+                Rule::Number(k, bound) => {
+                    if let Value::Number(raw) = v {
+                        let n = Decimal::parse(raw).ok_or("limit")?;
+                        let valid = match k.as_str() {
+                            "minimum" => !n.less(bound),
+                            "maximum" => !bound.less(&n),
+                            "exclusiveMinimum" => bound.less(&n),
+                            "exclusiveMaximum" => n.less(bound),
+                            _ => {
+                                self.charge(n.division_cost(bound))?;
+                                n.multiple(bound)
+                            }
+                        };
+                        if !valid {
+                            return Err("range");
+                        }
+                    }
+                }
+                Rule::Count(k, bound) => {
+                    let count = match v {
+                        Value::Text(s) if k.ends_with("Length") => {
+                            self.charge(s.len())?;
+                            s.chars().count()
+                        }
+                        Value::Object(o) if k.ends_with("Properties") => o.len(),
+                        Value::Array(a) if k.ends_with("Items") => a.len(),
+                        _ => continue,
+                    };
+                    if (k.starts_with("min") && count < *bound) || (k.starts_with("max") && count > *bound) {
+                        return Err("length");
+                    }
+                }
+                Rule::Pattern(p) => {
+                    if let Value::Text(s) = v {
+                        if !p.matches(s, &mut self.budget)? {
+                            return Err("pattern");
+                        }
+                    }
+                }
+                Rule::Unique => {
+                    if let Value::Array(items) = v {
+                        let mut seen = BTreeSet::new();
+                        for item in items {
+                            if !seen.insert(key(item, &mut self.budget)?) {
+                                return Err("unique");
+                            }
+                        }
+                    }
+                }
+                Rule::Required(trigger, keys) => {
+                    if let Value::Object(_) = v {
+                        self.charge(width)?;
+                        if let Some(name) = trigger {
+                            if v.get(name).is_none() {
+                                continue;
+                            }
+                        }
+                        for name in keys {
+                            self.charge(width + 1)?;
+                            if v.get(name).is_none() {
+                                return Err("missing");
+                            }
+                        }
+                    }
+                }
+                Rule::Dependency(name, child) => {
+                    self.charge(width)?;
+                    if v.get(name).is_some() {
+                        merge(&mut marks, self.eval(*child, v)?);
+                    }
+                }
+                Rule::Reference(target, name) => {
+                    let mut child = *target;
+                    if let Some(anchor) = name {
+                        for resource in &self.stack {
+                            self.budget = self.budget.checked_sub(plan.dynamic.len()).ok_or("limit")?;
+                            if let Some((_, _, i)) =
+                                plan.dynamic.iter().find(|(r, s, _)| r == resource && s == anchor)
+                            {
+                                child = *i;
+                                break;
+                            }
+                        }
+                    }
+                    merge(&mut marks, self.eval(child, v)?);
+                }
+                Rule::Not(child) => {
+                    if self.trial(*child, v)?.is_some() {
+                        return Err("not");
+                    }
+                }
+                Rule::Branches(k, children) => {
+                    let mut matches = 0;
+                    for child in children {
+                        if let Some(result) = self.trial(*child, v)? {
+                            matches += 1;
+                            merge(&mut marks, result);
+                        } else if k == "allOf" {
+                            return Err("allOf");
+                        }
+                    }
+                    if matches == 0 || (k == "oneOf" && matches != 1) {
+                        return Err("composition");
+                    }
+                }
+            }
+        }
+        if let Some(test) = node.condition {
+            let branch = if let Some(result) = self.trial(test, v)? {
+                merge(&mut marks, result);
+                node.yes
+            } else {
+                node.no
+            };
+            if let Some(child) = branch {
+                merge(&mut marks, self.eval(child, v)?);
+            }
+        }
+        if let Value::Object(fields) = v {
+            for (i, (name, item)) in fields.iter().enumerate() {
+                if let Some(child) = node.names {
+                    self.charge(name.len())?;
+                    self.eval(child, &Value::Text(name.clone()))?;
+                }
+                self.charge(node.properties.len())?;
+                // additionalProperties considers adjacent properties and patterns only.
+                let mut local = false;
+                for (field, child) in &node.properties {
+                    if field == name {
+                        self.eval(*child, item)?;
+                        local = true;
+                    }
+                }
+                for (pattern, child) in &node.patterns {
+                    if pattern.matches(name, &mut self.budget)? {
+                        self.eval(*child, item)?;
+                        local = true;
+                    }
+                }
+                if !local {
+                    if let Some(child) = node.additional {
+                        match self.eval(child, item) {
+                            Err("false") => return Err("extra"),
+                            other => {
+                                other?;
+                            }
+                        }
+                        local = true;
+                    }
+                }
+                if local {
+                    marks[i] = true;
+                }
+                if !marks[i] {
+                    if let Some(child) = node.more_keys {
+                        self.eval(child, item)?;
+                        marks[i] = true;
+                    }
+                }
+            }
+        }
+        if let Value::Array(items) = v {
+            let mut found = 0;
+            for (i, item) in items.iter().enumerate() {
+                if let Some(child) = node.prefix.get(i).copied().or(node.items) {
+                    self.eval(child, item)?;
+                    marks[i] = true;
+                }
+                if let Some(child) = node.contains {
+                    if self.trial(child, item)?.is_some() {
+                        found += 1;
+                        marks[i] = true;
+                    }
+                }
+                if !marks[i] {
+                    if let Some(child) = node.more_items {
+                        self.eval(child, item)?;
+                        marks[i] = true;
+                    }
+                }
+            }
+            if node.contains.is_some() && (found < node.min || found > node.max) {
+                return Err("contains");
+            }
+        }
+        Ok(marks)
+    }
+}

@@ -1,0 +1,297 @@
+//! Bounded RFC 6570 string expansion and canonical reverse routing.
+//! No URI is opened. Do not normalize a captured URI into a filesystem path.
+#![dialect(Rust)]
+
+use crate::primitives::Arguments;
+
+const LIMIT: usize = 2048;
+const BAD: &str = "URI template";
+
+fn unreserved(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"-._~".contains(&b)
+}
+fn reserved(b: u8) -> bool {
+    b":/?#[]@!$&'()*+,;=".contains(&b)
+}
+
+fn literal(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    while let Some(c) = bytes.next() {
+        if c == b'%' {
+            for _ in 0..2 {
+                if !bytes.next().is_some_and(|b| b.is_ascii_hexdigit()) {
+                    return false;
+                }
+            }
+        } else if !unreserved(c) && !reserved(c) {
+            return false;
+        }
+    }
+    true
+}
+
+pub(super) fn uri(s: &str) -> bool {
+    if s.len() > LIMIT || !literal(s) || s.matches('#').count() > 1 {
+        return false;
+    }
+    let Some((scheme, body)) = s.split_once(':') else {
+        return false;
+    };
+    if body.is_empty()
+        || !scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        || !scheme.bytes().all(|c| c.is_ascii_alphanumeric() || b"+-.".contains(&c))
+    {
+        return false;
+    }
+    let http = scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http");
+    let path = if let Some(after) = body.strip_prefix("//") {
+        let authority = after.split(|c| c == '/' || c == '?' || c == '#').next().unwrap();
+        let host = authority.split_once('@').map(|(_, tail)| tail).unwrap_or(authority);
+        if host.contains('@') || (http && (host.is_empty() || host.starts_with(':'))) {
+            return false;
+        }
+        let port = if let Some(ip) = host.strip_prefix('[') {
+            let Some((addr, suffix)) = ip.split_once(']') else {
+                return false;
+            };
+            if !addr.contains(':') || !addr.bytes().all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.') {
+                return false;
+            }
+            suffix
+        } else {
+            if host.contains('[') || host.contains(']') {
+                return false;
+            }
+            host.find(':').map(|i| &host[i..]).unwrap_or("")
+        };
+        if !port.is_empty() && !port.strip_prefix(':').is_some_and(|p| p.bytes().all(|c| c.is_ascii_digit())) {
+            return false;
+        }
+        &after[authority.len()..]
+    } else {
+        if http {
+            return false;
+        }
+        body
+    };
+    !path.contains('[') && !path.contains(']')
+}
+
+fn escaped(s: &str, allow_reserved: bool) -> String {
+    let mut out = String::new();
+    let mut rest = s.as_bytes();
+    while let Some((&c, tail)) = rest.split_first() {
+        if unreserved(c) || (allow_reserved && reserved(c)) {
+            out.push(c as char);
+        } else if allow_reserved
+            && c == b'%'
+            && tail.len() >= 2
+            && tail[0].is_ascii_hexdigit()
+            && tail[1].is_ascii_hexdigit()
+        {
+            out.push('%');
+        } else {
+            out.push_str(&format!("%{:02X}", c));
+        }
+        rest = tail;
+    }
+    out
+}
+
+struct Part<'a> {
+    prefix: &'a str,
+    operator: char,
+    vars: Vec<(&'a str, Option<usize>)>,
+}
+
+fn parts(source: &str, route: bool) -> Result<Vec<Part<'_>>, &'static str> {
+    if source.len() > LIMIT {
+        return Err(BAD);
+    }
+    let mut parts = Vec::new();
+    let mut tail = source;
+    let mut count = 0;
+    while let Some((prefix, rest)) = tail.split_once('{') {
+        if !literal(prefix) {
+            return Err(BAD);
+        }
+        let (expr, next) = rest.split_once('}').ok_or(BAD)?;
+        let first = expr.chars().next().ok_or(BAD)?;
+        let (op, vars) = if "+#./;?&".contains(first) { (first, &expr[1..]) } else { (' ', expr) };
+        if route && (matches!(op, '+' | '#' | '.') || (prefix.is_empty() && op == ' ')) {
+            return Err(BAD);
+        }
+        let mut names = Vec::new();
+        for spec in vars.split(',') {
+            count += 1;
+            if count > 32 {
+                return Err(BAD);
+            }
+            let (name, max) = if let Some((name, n)) = spec.split_once(':') {
+                if route || n.len() > 4 || n.starts_with('0') || !n.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(BAD);
+                }
+                (name, Some(n.parse::<usize>().map_err(|_| BAD)?))
+            } else {
+                (spec.strip_suffix('*').unwrap_or(spec), None)
+            };
+            if name.is_empty()
+                || name.len() > 128
+                || !literal(name)
+                || name.split('.').any(|p| p.is_empty())
+                || !name.bytes().all(|c| c.is_ascii_alphanumeric() || b"_.%".contains(&c))
+            {
+                return Err(BAD);
+            }
+            names.push((name, max));
+        }
+        parts.push(Part { prefix, operator: op, vars: names });
+        tail = next;
+    }
+    if !literal(tail) {
+        return Err(BAD);
+    }
+    parts.push(Part { prefix: tail, operator: ' ', vars: Vec::new() });
+    Ok(parts)
+}
+
+pub(super) fn variables(source: &str, route: bool) -> Result<Vec<String>, &'static str> {
+    let parts = parts(source, route)?;
+    let mut names = Vec::new();
+    for p in &parts {
+        for (name, _) in &p.vars {
+            if names.iter().any(|n| n == name) {
+                if route {
+                    return Err(BAD);
+                }
+            } else {
+                names.push(name.to_string());
+            }
+        }
+    }
+    // A delimiter between expressions must not itself be data in a
+    // simple expansion. A final literal can be stripped from the right.
+    if route
+        && parts
+            .iter()
+            .skip(1)
+            .any(|p| !p.vars.is_empty() && !p.prefix.is_empty() && !p.prefix.bytes().any(reserved))
+    {
+        return Err(BAD);
+    }
+    if route && names.is_empty() {
+        return Err(BAD);
+    }
+    let args = names.iter().map(|n| (n.clone(), "v".to_string())).collect();
+    expand(source, &args)?;
+    Ok(names)
+}
+
+fn separator(op: char) -> char {
+    match op {
+        '?' | '&' => '&',
+        '.' | '/' | ';' => op,
+        _ => ',',
+    }
+}
+
+pub(super) fn expand(source: &str, args: &Arguments) -> Result<String, &'static str> {
+    if args.len() > 32 {
+        return Err(BAD);
+    }
+    for (i, (name, v)) in args.iter().enumerate() {
+        if v.len() > LIMIT || name.is_empty() || name.len() > 128 || args[..i].iter().any(|(n, _)| n == name) {
+            return Err(BAD);
+        }
+    }
+    let mut out = String::new();
+    for p in parts(source, false)? {
+        out.push_str(p.prefix);
+        let mut first = true;
+        for (name, max) in p.vars {
+            let Some((_, value)) = args.iter().find(|(n, _)| n == name) else {
+                continue;
+            };
+            if first {
+                if !matches!(p.operator, ' ' | '+') {
+                    out.push(p.operator);
+                }
+                first = false;
+            } else {
+                out.push(separator(p.operator));
+            }
+            if matches!(p.operator, '?' | '&' | ';') {
+                out.push_str(name);
+                if p.operator != ';' || !value.is_empty() {
+                    out.push('=');
+                }
+            }
+            let s: String = value.chars().take(max.unwrap_or(LIMIT)).collect();
+            out.push_str(&escaped(&s, matches!(p.operator, '+' | '#')));
+            if out.len() > LIMIT {
+                return Err(BAD);
+            }
+        }
+    }
+    if !uri(&out) {
+        return Err(BAD);
+    }
+    Ok(out)
+}
+
+pub(super) fn bindings(source: &str, input: &str) -> Result<Arguments, &'static str> {
+    variables(source, true)?;
+    if !uri(input) {
+        return Err(BAD);
+    }
+    let mut args = Vec::new();
+    let parts = parts(source, true)?;
+    let mut rest = input;
+    for (i, p) in parts.iter().enumerate() {
+        rest = rest.strip_prefix(p.prefix).ok_or(BAD)?;
+        if p.vars.is_empty() {
+            break;
+        }
+        let op = p.operator;
+        if op != ' ' {
+            if let Some(t) = rest.strip_prefix(op) {
+                rest = t;
+            } else if matches!(op, '?' | '&' | ';') {
+                continue;
+            } else {
+                return Err(BAD);
+            }
+        }
+        let next = &parts[i + 1];
+        let end = if next.vars.is_empty() {
+            rest.strip_suffix(next.prefix).ok_or(BAD)?.len()
+        } else if !next.prefix.is_empty() {
+            rest.find(next.prefix).ok_or(BAD)?
+        } else {
+            rest.find(next.operator).unwrap_or(rest.len())
+        };
+        let raw = &rest[..end];
+        rest = &rest[end..];
+        let values: Vec<_> = raw.split(separator(op)).collect();
+        if matches!(op, '?' | '&' | ';') {
+            for pair in values {
+                let (name, s) = pair.split_once('=').unwrap_or((pair, ""));
+                if !p.vars.iter().any(|(n, _)| *n == name) {
+                    return Err(BAD);
+                }
+                args.push((name.to_string(), crate::schema_uri::fragment(s).map_err(|_| BAD)?));
+            }
+        } else {
+            if values.len() != p.vars.len() {
+                return Err(BAD);
+            }
+            for ((name, _), s) in p.vars.iter().zip(values) {
+                args.push((name.to_string(), crate::schema_uri::fragment(s).map_err(|_| BAD)?));
+            }
+        }
+    }
+    if !rest.is_empty() || expand(source, &args)? != input {
+        return Err(BAD);
+    }
+    Ok(args)
+}

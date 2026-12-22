@@ -1,0 +1,83 @@
+name: SDK checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sdk-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: SDK checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Tooling, API and compatibility tests
+        run: |
+          python3 tools/test_tools.py
+          python3 tools/test_kit.py
+          python3 tools/test_preview.py
+          python3 tools/test_stability.py
+          python3 tools/api_docs.py
+          python3 tools/stability.py
+          python3 -m unittest tools.compat.test_legacy tools.compat.test_tasks
+      - name: Reproduce generated schema outputs
+        run: |
+          npm --prefix tools/schema ci --ignore-scripts --no-audit --no-fund
+          npm --prefix tools/schema test
+      - name: HTTP boundary tests
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --require-hashes -r tools/remote/requirements.txt
+          .venv/bin/python -m unittest tools.remote.test_remote
+
+  verify:
+    name: Checked Rattle build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Pull pinned Linux compiler image
+        run: docker pull --platform linux/amd64 "$(python3 -c 'import json; print(json.load(open("toolchain.json"))["image"])')"
+      - name: Verify the stock decision and run the SDK checks
+        run: python3 tools/verify.py
+      - name: Set up Node for manual release verification
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Verify peers and both release archives
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          npm --prefix tools/peer ci --ignore-scripts --no-audit --no-fund
+          npm --prefix tools/peer test
+          python3 tools/preview.py
+          python3 tools/preview.py --check
+          mkdir build/runtime
+          tar -xzf build/preview/*/*-linux-amd64.tar.gz -C build/runtime
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --require-hashes -r tools/remote/requirements.txt
+          .venv/bin/python -m tools.remote build/runtime/*-linux-amd64 --peer
+          .venv/bin/python -m tools.compat build/runtime/*-linux-amd64 --tasks --peer
+          python3 tools/stability.py --evidence

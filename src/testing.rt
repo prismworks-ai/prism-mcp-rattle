@@ -1,0 +1,78 @@
+//! In-memory assertions for a synchronous, single-call MCP test.
+//! Supply a fresh or idle driver. This deliberately bypasses client-side
+//! validation to exercise the server's own invalid-argument path.
+#![dialect(Rust)]
+
+use crate::json::{self, Value};
+use crate::server::Driver;
+use crate::wire::REVISION;
+
+/// Expected structured object, corrective tool error or JSON-RPC error.
+pub enum Expect<'a> {
+    /// Compare nested records using JSON equality, ignoring object member order.
+    Output(&'a str),
+    /// Require isError without any structured output.
+    ToolError,
+    /// Require this JSON-RPC error code without a result.
+    Protocol(i64),
+}
+
+/// Run one call through the actual server driver without opening any pipes.
+///
+/// # Arguments
+/// An idle test driver, tool name, JSON arguments and an expected response.
+/// Use synthetic identity, policy and handlers. A permitted call invokes real code.
+///
+/// # Returns
+/// Unit after one matching terminal response. The driver is idle again.
+///
+/// # Errors
+/// Panics on malformed fixtures, a busy or closed driver, or any mismatch.
+/// Test handler entry separately. A reply alone cannot establish execution.
+///
+/// # MCP
+/// 2026-07-28 tools/call. Bypasses client validation to exercise server rejection.
+///
+/// # Verification
+/// The stock server and generated starter exercise all three outcome categories.
+///
+/// # Example
+/// testing::call(&mut driver, "stock.lookup", r#"{"sku":17}"#, Expect::ToolError);
+pub fn call(driver: &mut Driver<'_>, name: &str, arguments: &str, expected: Expect<'_>) {
+    assert!(driver.idle());
+    let target = Value::Text(name.to_string()).encode();
+    let args = json::decode(arguments).unwrap().encode();
+    let frame = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"_meta":{{"io.modelcontextprotocol/protocolVersion":"{}","io.modelcontextprotocol/clientCapabilities":{{}}}},"name":{},"arguments":{}}}}}"#, REVISION, target, args);
+    let response = match driver.receive(&frame).unwrap() {
+        Some(immediate) => immediate,
+        None => driver.step().unwrap().unwrap(),
+    };
+    assert!(driver.idle());
+    let reply = json::decode(&response).unwrap();
+    assert_eq!(reply.text("jsonrpc"), Some("2.0"));
+    assert_eq!(reply.get("id").unwrap().encode(), "1");
+    if let Expect::Protocol(code) = expected {
+        assert!(reply.get("result").is_none());
+        assert_eq!(reply.get("error").unwrap().get("code").unwrap().encode(), code.to_string());
+        return;
+    }
+    assert!(reply.get("error").is_none());
+    let result = reply.get("result").unwrap();
+    assert_eq!(result.text("resultType"), Some("complete"));
+    match expected {
+        Expect::Output(raw) => {
+            assert!(matches!(result.get("isError"), None | Some(Value::Bool(false))));
+            let actual = result.get("structuredContent").unwrap();
+            let want = json::decode(raw).unwrap();
+            assert!(matches!(want, Value::Object(_)));
+            let mut budget = 16000000;
+            let expected = crate::schema_rules::key(&want, &mut budget).unwrap();
+            assert!(crate::schema_rules::key(actual, &mut budget).unwrap() == expected);
+        }
+        Expect::ToolError => {
+            assert!(matches!(result.get("isError"), Some(Value::Bool(true))));
+            assert!(result.get("structuredContent").is_none());
+        }
+        Expect::Protocol(_) => panic!("unexpected error"),
+    }
+}

@@ -1,0 +1,272 @@
+//! Stateful tests for deterministic catalogs, cursors and private caches.
+#![dialect(Rust)]
+
+use crate::catalog;
+use crate::client::{Client, Error, Fetch, Query, Reply};
+use crate::primitive_demo::{handle, prompt, resource, settings};
+use crate::primitives::{Answer, Service};
+use crate::server::Driver;
+use crate::{cache::Cache, json, paging::Pages};
+fn service() -> Service {
+    let mut second = prompt();
+    second.name = "zulu".to_string();
+    Service::new(
+        vec![resource("stock://z"), resource("stock://guide")],
+        vec![resource("stock://z/{sku}"), resource("stock://items/{sku}")],
+        vec![second, prompt()],
+        false,
+        |ctx, _, _| Some(ctx.deadline),
+        handle,
+    )
+    .unwrap()
+}
+
+fn send(driver: &mut Driver<'_>, frame: &str) -> String {
+    driver.receive(frame).unwrap().or_else(|| driver.step().unwrap()).unwrap()
+}
+
+fn deliver(driver: &mut Driver<'_>, client: &mut Client) -> Result<Reply, Error> {
+    let reply = send(driver, &client.take_frame().unwrap());
+    client.receive(&reply).unwrap().unwrap().result
+}
+
+fn pending(client: &mut Client, query: Query) {
+    assert!(matches!(client.fetch(query, 5000), Ok(Fetch::Pending(_))));
+}
+
+fn hit(client: &mut Client, query: Query) {
+    assert!(matches!(client.fetch(query, 5000), Ok(Fetch::Hit(_))));
+    assert!(client.take_frame().is_none());
+}
+
+fn name(page: Reply) -> String {
+    match page {
+        Reply::Tools(v) if v.len() == 1 => v[0].name().to_string(),
+        Reply::Answer(Answer::Resources(v) | Answer::Templates(v)) if v.len() == 1 => v[0].uri.clone(),
+        Reply::Answer(Answer::Prompts(v)) if v.len() == 1 => v[0].name.clone(),
+        _ => panic!("expected one entry"),
+    }
+}
+
+fn catalogs() {
+    let service = service();
+    let tools = vec![crate::server_demo::reserved(), crate::catalog_demo::lookup()];
+    let catalog = catalog::freeze(1, tools, |_| None).unwrap();
+    let driver = Driver::with_service(Some(&catalog), settings(), &service).unwrap();
+    let mut driver = driver.with_paging(1, 60000, 30000).unwrap();
+    let mut client = Client::new();
+    let first = client.fetch(Query::Tools(None), 5000).unwrap();
+    assert!(matches!(first, Fetch::Pending(1)));
+    assert!(matches!(client.fetch(Query::Tools(None), 5000), Err(Error::Busy)));
+    for (query, a, b) in [
+        (Query::Tools(None), "stock.lookup", "stock.reserved"),
+        (Query::Resources(None), "stock://guide", "stock://z"),
+        (Query::Templates(None), "stock://items/{sku}", "stock://z/{sku}"),
+        (Query::Prompts(None), "lookup", "zulu"),
+    ] {
+        if query != Query::Tools(None) {
+            pending(&mut client, query.clone());
+        }
+        let Reply::Page(page, next) = deliver(&mut driver, &mut client).unwrap() else {
+            panic!("missing page");
+        };
+        assert_eq!(name(*page), a);
+        pending(&mut client, next.clone());
+        assert_eq!(name(deliver(&mut driver, &mut client).unwrap()), b);
+        hit(&mut client, query);
+        hit(&mut client, next);
+    }
+    let read = Query::Read("stock://guide".to_string());
+    for query in [Query::Discover, read.clone()] {
+        pending(&mut client, query.clone());
+        deliver(&mut driver, &mut client).unwrap();
+        hit(&mut client, query.clone());
+        pending(&mut Client::new(), query);
+    }
+    let update =
+        r#"{"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":"stock://guide/part"}}"#;
+    assert!(client.receive(update).unwrap().is_none());
+    hit(&mut client, read.clone());
+    let stream = watch(&mut client);
+    let update = tagged(update, stream);
+    assert!(matches!(client.receive(&update).unwrap().unwrap().result, Ok(Reply::Changed(_))));
+    hit(&mut client, Query::Resources(None));
+    pending(&mut client, read.clone());
+    let reply = send(&mut driver, &client.take_frame().unwrap());
+    client.receive(&update).unwrap();
+    assert!(matches!(client.receive(&reply).unwrap().unwrap().result, Err(Error::Stale)));
+    pending(&mut client, read.clone());
+    deliver(&mut driver, &mut client).unwrap();
+    pending(&mut client, Query::Read("stock://guide?x".to_string()));
+    assert!(matches!(deliver(&mut driver, &mut client), Err(Error::Protocol(-32602))));
+    hit(&mut client, read);
+    client
+        .receive(&tagged(
+            r#"{"jsonrpc":"2.0","method":"notifications/resources/list_changed","params":{}}"#,
+            stream,
+        ))
+        .unwrap();
+    hit(&mut client, Query::Tools(None));
+    pending(&mut client, Query::Templates(None));
+    assert!(driver.receive(&client.take_frame().unwrap()).unwrap().is_none());
+    driver.invalidate();
+    let failed = driver.step().unwrap().unwrap();
+    assert!(matches!(client.receive(&failed).unwrap().unwrap().result, Err(Error::Protocol(-32602))));
+    client.invalidate();
+    pending(&mut client, Query::Discover);
+    client.invalidate();
+    assert!(matches!(deliver(&mut driver, &mut client), Err(Error::Stale)));
+    pending(&mut client, Query::Discover);
+}
+
+fn revoked() {
+    let mut service = service();
+    // Withdraw visibility for one attempt and then restore the original view.
+    service.authorize = |ctx, _, key| {
+        if ctx.attempt == 2 && key == "stock://guide" {
+            None
+        } else {
+            Some(ctx.deadline)
+        }
+    };
+    let mut driver = Driver::with_service(None, settings(), &service).unwrap().with_paging(1, 60000, 0).unwrap();
+    let mut client = Client::new();
+    pending(&mut client, Query::Resources(None));
+    let Reply::Page(_, next) = deliver(&mut driver, &mut client).unwrap() else {
+        panic!("missing page");
+    };
+    pending(&mut client, next);
+    let request = client.take_frame().unwrap();
+    for _ in 0..2 {
+        assert!(send(&mut driver, &request).contains(r#""code":-32602"#));
+    }
+}
+
+fn cursors() {
+    let service = service();
+    let mut driver =
+        Driver::with_service(None, settings(), &service).unwrap().with_paging(1, 60000, 1000).unwrap();
+    let mut config = settings();
+    config.subject += 1;
+    let mut other = Driver::with_service(None, config, &service).unwrap().with_paging(1, 60000, 1000).unwrap();
+    let mut client = Client::new();
+    let query = Query::Resources(None);
+    pending(&mut client, query.clone());
+    let Reply::Page(_, next) = deliver(&mut driver, &mut client).unwrap() else {
+        panic!("missing page");
+    };
+    let token = next.cursor().unwrap();
+    assert!(matches!(client.fetch(Query::Tools(Some(token.to_string())), 5000), Err(Error::Input("cursor"))));
+    pending(&mut client, next.clone());
+    let frame = client.take_frame().unwrap();
+    let invalid = |reply: String| assert!(reply.contains(r#""code":-32602"#));
+    invalid(send(&mut other, &frame));
+    invalid(send(&mut driver, &frame.replace(token, "changed")));
+    invalid(send(&mut driver, &frame.replace("resources/list", "prompts/list")));
+    invalid(send(&mut driver, &frame.replace(r#""cursor":"#, r#""filter":"all","cursor":"#)));
+    let last = send(&mut driver, &frame);
+    assert!(last.contains("stock://z"));
+    driver.invalidate();
+    let stale = send(&mut driver, &frame);
+    assert!(matches!(client.receive(&stale).unwrap().unwrap().result, Err(Error::Protocol(-32602))));
+    pending(&mut client, query);
+    let Reply::Page(_, next) = deliver(&mut driver, &mut client).unwrap() else {
+        panic!("missing page");
+    };
+    pending(&mut client, next);
+    deliver(&mut driver, &mut client).unwrap();
+}
+
+fn answer(client: &mut Client, frame: &str) -> Result<Reply, Error> {
+    client.take_frame().unwrap();
+    client.receive(frame).unwrap().unwrap().result
+}
+
+fn hostile() {
+    let start = r#"{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","cacheScope":"private","ttlMs":10000,"nextCursor":"","prompts":[{"name":"a"}]}}"#;
+    let last = r#"{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","cacheScope":"private","ttlMs":0,"prompts":[{"name":"b"}]}}"#;
+    let query = Query::Prompts(None);
+    for bad in [
+        last.replace("private", "public"),
+        last.replace("\"b\"", "\"a\""),
+        last.replace("\"prompts\"", r#""nextCursor":"","prompts""#),
+    ] {
+        let mut client = Client::new();
+        pending(&mut client, query.clone());
+        let Reply::Page(_, next) = answer(&mut client, start).unwrap() else {
+            panic!("empty cursor lost");
+        };
+        assert_eq!(next.cursor(), Some(""));
+        pending(&mut client, next);
+        assert!(matches!(answer(&mut client, &bad), Err(Error::Malformed)));
+        pending(&mut client, query.clone());
+    }
+    let mut client = Client::new();
+    pending(&mut client, query.clone());
+    let Reply::Page(_, next) = answer(&mut client, start).unwrap() else {
+        panic!("empty cursor lost");
+    };
+    pending(&mut client, next.clone());
+    answer(&mut client, last).unwrap();
+    hit(&mut client, query.clone());
+    pending(&mut client, next.clone());
+    answer(&mut client, &last.replace(":2,", ":3,")).unwrap();
+    let stream = watch(&mut client);
+    client
+        .receive(&tagged(r#"{"jsonrpc":"2.0","method":"notifications/prompts/list_changed","params":{}}"#, stream))
+        .unwrap();
+    assert!(matches!(client.fetch(next, 5000), Err(Error::Input("cursor"))));
+    pending(&mut client, query);
+}
+
+fn tagged(frame: &str, id: u64) -> String {
+    let meta = format!(r#""_meta":{{"io.modelcontextprotocol/subscriptionId":{}}}"#, id);
+    if frame.contains(r#""params":{}"#) {
+        frame.replace(r#""params":{}"#, &format!(r#""params":{{{}}}"#, meta))
+    } else {
+        frame.replace(r#""params":{"#, &format!(r#""params":{{{},"#, meta))
+    }
+}
+
+fn watch(client: &mut Client) -> u64 {
+    use crate::interactions::Change;
+    let id = client
+        .listen(vec![Change::Resources, Change::Prompts, Change::Resource("stock://guide/part".to_string())], 5000)
+        .unwrap();
+    client.take_frame().unwrap();
+    let ack = tagged(
+        r#"{"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged","params":{"notifications":{"resourcesListChanged":true,"promptsListChanged":true,"resourceSubscriptions":["stock://guide/part"]}}}"#,
+        id,
+    );
+    assert!(matches!(client.receive(&ack).unwrap().unwrap().result, Ok(Reply::Listening(_))));
+    id
+}
+
+fn limits() {
+    let mut pages = Pages::new(1, 10, 1000);
+    let keys = vec!["a".to_string(), "b".to_string()];
+    let token = pages.window("tools/list", keys.clone(), None, 2, 20).ok().unwrap().next.unwrap();
+    let page = pages.window("tools/list", keys.clone(), None, 3, 50).ok().unwrap();
+    assert_eq!(page.next.as_deref(), Some(token.as_str()));
+    assert!(pages.hints(3, page.until, None).contains(r#""ttlMs":9,"#));
+    assert!(pages.window("tools/list", keys, Some(&token), 12, 50).is_err());
+    let mut cache = Cache::new();
+    let data = json::decode(r#"{"ttlMs":10}"#).unwrap();
+    cache.accept(&Query::Discover, &data, 20, true, "request", "reply").unwrap();
+    assert!(cache.hit(&Query::Discover, 29).is_some());
+    assert!(cache.hit(&Query::Discover, 30).is_none());
+    for i in 0..65 {
+        cache.accept(&Query::Read(i.to_string()), &data, 30, true, "request", "reply").unwrap();
+    }
+    assert!(cache.hit(&Query::Read("0".to_string()), 31).is_none());
+    assert!(cache.hit(&Query::Read("64".to_string()), 31).is_some());
+}
+
+pub(super) fn check() {
+    limits();
+    catalogs();
+    cursors();
+    revoked();
+    hostile();
+    println!("pagination: ok");
+}

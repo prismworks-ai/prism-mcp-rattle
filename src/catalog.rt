@@ -1,0 +1,354 @@
+//! Immutable tool registrations, per-attempt authorization and checked records.
+#![dialect(Rust)]
+
+use crate::json::{self, Value};
+use crate::schema::{self, Plan};
+
+/// A JSON field value. Nested records and arrays retain their order.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Scalar {
+    /// UTF-8 text. Length bounds count Unicode scalar values.
+    Text(String),
+    /// An integer represented exactly in signed 64 bits.
+    Integer(i64),
+    /// A JSON boolean, distinct from an integer.
+    Boolean(bool),
+    /// JSON null.
+    Null,
+    /// Exact JSON number spelling, including fractions and large integers.
+    Number(String),
+    /// Nested object with unique names.
+    Object(Record),
+    /// Ordered sequence of JSON values.
+    Array(Vec<Scalar>),
+}
+
+/// An ordered record of named values. Both boundaries reject duplicate keys.
+pub type Record = Vec<(String, Scalar)>;
+
+/// A configuration error in a tool schema. Names here come from the host.
+#[derive(Debug, PartialEq)]
+pub enum SchemaError {
+    /// Unsupported keyword, type or dialect.
+    Unsupported(String),
+    /// Malformed schema or inconsistent constraint.
+    Invalid(&'static str),
+    /// Schema, instance or evaluation exceeds a documented limit.
+    Limit,
+}
+
+/// Catalog failures. Handler and output failures occur after entry.
+#[derive(Debug, PartialEq)]
+pub enum Error {
+    /// Missing epoch, empty catalog or too many entries.
+    InvalidCatalog,
+    /// The given key is zero or its name or policy is invalid.
+    InvalidTool(u64),
+    /// A key or case-sensitive name was already registered.
+    Duplicate(u64),
+    /// The input schema for this key did not compile.
+    InputSchema(u64, SchemaError),
+    /// The output schema for this key did not compile.
+    OutputSchema(u64, SchemaError),
+    /// The tool was not found or the host denied access.
+    Unavailable,
+    /// Missing or expired host context, stale grant or clock rollback.
+    Stale,
+    /// Stable category for invalid arguments. The handler did not run.
+    InvalidInput(&'static str),
+    /// The handler reported failure.
+    Handler,
+    /// The handler produced a record outside its declared output contract.
+    InvalidOutput(&'static str),
+}
+
+/// One host registration, including both schemas and a typed handler.
+pub struct Tool<'a> {
+    /// Stable, unique and nonzero within the snapshot.
+    pub key: u64,
+    /// Case-sensitive MCP tool name.
+    pub name: &'a str,
+    /// Explicit host action name.
+    pub policy: &'a str,
+    /// JSON text for the input object contract.
+    pub input: &'a str,
+    /// JSON schema object checked against the returned record.
+    pub output: &'a str,
+    /// Consumes validated fields and returns a record or a host failure.
+    pub handler: fn(&Context, &Record) -> Result<Record, ()>,
+}
+
+/// Trusted host context. All identifiers are nonzero and independent of peer metadata.
+pub struct Context {
+    /// Authenticated tenant handle.
+    pub tenant: u64,
+    /// Authenticated principal handle.
+    pub subject: u64,
+    /// Fresh host operation handle for this attempt.
+    pub attempt: u64,
+    /// Exclusive deadline in host monotonic ticks.
+    pub deadline: u64,
+    /// Number of successfully redeemed retry states in this interaction.
+    pub round: usize,
+    /// Peer-supplied elicitation answers checked against the requested shape. Never use as proof of identity.
+    pub inputs: Vec<(String, crate::interactions::Decision)>,
+    pub(super) stop: Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, std::time::Instant)>,
+}
+
+impl Context {
+    /// Construct a trusted local context with no attached transport.
+    ///
+    /// # Arguments
+    /// Supply nonzero tenant, subject and fresh attempt identifiers and an exclusive deadline.
+    ///
+    /// # Returns
+    /// A context for one preparation.
+    ///
+    /// # Errors
+    /// Preparation rejects missing identifiers and expired deadlines.
+    ///
+    /// # MCP
+    /// Local host API independent of the wire request ID.
+    ///
+    /// # Verification
+    /// Executable checks only.
+    ///
+    /// # Example
+    /// let context = Context::new(5, 42, attempt, 30);
+    pub fn new(tenant: u64, subject: u64, attempt: u64, deadline: u64) -> Self {
+        Self { tenant, subject, attempt, deadline, round: 0, inputs: Vec::new(), stop: None }
+    }
+
+    /// Poll for cancellation or timeout inside a server handler.
+    ///
+    /// # Arguments
+    /// Borrow the context supplied to the handler.
+    ///
+    /// # Returns
+    /// True when the server signalled stop or its monotonic deadline elapsed.
+    ///
+    /// # Errors
+    /// Local contexts have no attached signal. A false reading cannot guarantee future permission.
+    ///
+    /// # MCP
+    /// 2026-07-28 notifications/cancelled
+    ///
+    /// # Verification
+    /// Cooperative checks only. Already completed effects cannot be rolled back.
+    ///
+    /// # Example
+    /// if context.cancelled() { return Err(()); }
+    pub fn cancelled(&self) -> bool {
+        match &self.stop {
+            Some((flag, start)) => flag.load(std::sync::atomic::Ordering::SeqCst)
+                || start.elapsed().as_millis() >= self.deadline as u128,
+            None => false,
+        }
+    }
+}
+
+/// Read-only view passed to the host policy after validation.
+pub struct Candidate<'a> {
+    /// Frozen catalog revision.
+    pub epoch: u64,
+    /// Stable handler key.
+    pub key: u64,
+    /// Exact name from the registration.
+    pub name: &'a str,
+    /// Registered policy action.
+    pub policy: &'a str,
+    /// Host identity and attempt, independent of the wire ID.
+    pub context: &'a Context,
+    /// The same validated record the handler will receive.
+    pub input: &'a Record,
+}
+
+struct Entry<'a> {
+    tool: Tool<'a>,
+    input: Plan,
+    output: Plan,
+}
+
+/// A complete immutable snapshot. Keep it alive while permits reference it.
+pub struct Catalog<'a> {
+    epoch: u64,
+    entries: Vec<Entry<'a>>,
+    authorize: fn(&Candidate<'_>) -> Option<u64>,
+}
+
+/// Single-use permission tied to the original entry, argument record and host context.
+pub struct Permit<'a> {
+    entry: &'a Entry<'a>,
+    context: Context,
+    input: Record,
+    checked_at: u64,
+    expires: u64,
+}
+
+pub(super) fn identifier(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// Compile a complete catalog before publishing any entry.
+///
+/// # Arguments
+/// Supply a nonzero epoch, tool definitions and a trusted policy function.
+/// The policy returns an exclusive expiry in monotonic ticks, or None to deny.
+///
+/// # Returns
+/// An immutable snapshot borrowing the supplied definitions.
+///
+/// # Errors
+/// Invalid or duplicate registrations and unsupported schemas fail the entire build.
+///
+/// # MCP
+/// 2026-07-28 tools/list and tools/call
+///
+/// # Verification
+/// Executable tests only. The stock decision has a separate V1 contract.
+///
+/// # Example
+/// let catalog = catalog::freeze(1, vec![lookup()], policy).unwrap();
+pub fn freeze<'a>(
+    epoch: u64,
+    tools: Vec<Tool<'a>>,
+    authorize: fn(&Candidate<'_>) -> Option<u64>,
+) -> Result<Catalog<'a>, Error> {
+    if epoch == 0 || tools.is_empty() || tools.len() > 64 { return Err(Error::InvalidCatalog); }
+    let mut entries: Vec<Entry<'a>> = Vec::new();
+    for tool in tools {
+        let key = tool.key;
+        if key == 0 || !identifier(tool.name) || !identifier(tool.policy) { return Err(Error::InvalidTool(key)); }
+        if entries.iter().any(|e| e.tool.key == key || e.tool.name == tool.name) {
+            return Err(Error::Duplicate(key));
+        }
+        let input = schema::compile(tool.input).map_err(|e| Error::InputSchema(key, e))?;
+        let output = schema::compile_output(tool.output).map_err(|e| Error::OutputSchema(key, e))?;
+        let index = entries.iter().position(|e| e.tool.name > tool.name).unwrap_or(entries.len());
+        entries.insert(index, Entry { tool, input, output });
+    }
+    Ok(Catalog { epoch, entries, authorize })
+}
+
+impl<'a> Catalog<'a> {
+    /// Inspect the complete host inventory in deterministic name order.
+    ///
+    /// # Arguments
+    /// Borrow the frozen catalog.
+    ///
+    /// # Returns
+    /// Tool names for local inspection. Client visibility is a separate decision.
+    ///
+    /// # Errors
+    /// No lookup or policy evaluation occurs.
+    ///
+    /// # MCP
+    /// 2026-07-28 tools/list
+    ///
+    /// # Verification
+    /// Ordering is exercised by the catalog tests.
+    ///
+    /// # Example
+    /// assert_eq!(catalog.names(), vec!["stock.lookup"]);
+    pub fn names(&self) -> Vec<&str> {
+        self.entries.iter().map(|entry| entry.tool.name).collect()
+    }
+
+    /// Borrow the registered input and output schemas by exact tool name.
+    ///
+    /// # Arguments
+    /// Pass the case-sensitive name from the local inventory.
+    ///
+    /// # Returns
+    /// The input and output JSON texts, without the action, key or handler.
+    ///
+    /// # Errors
+    /// None indicates no matching definition. Apply visibility before listing tools to a peer.
+    ///
+    /// # MCP
+    /// 2026-07-28 tools/list
+    ///
+    /// # Verification
+    /// The tutorial compares the returned pair with the registered source.
+    ///
+    /// # Example
+    /// assert_eq!(catalog.schemas("stock.lookup"), Some((INPUT, OUTPUT)));
+    pub fn schemas(&self, name: &str) -> Option<(&str, &str)> {
+        let entry = self.entries.iter().find(|e| e.tool.name == name)?;
+        Some((entry.tool.input, entry.tool.output))
+    }
+
+    /// Prepare and authorize one local tool call without invoking it.
+    ///
+    /// # Arguments
+    /// Pass the tool name, JSON argument object, trusted host context and current tick.
+    ///
+    /// # Returns
+    /// A move-only permit borrowing the selected entry in this snapshot.
+    ///
+    /// # Errors
+    /// Invalid input, missing authority or a stale deadline cannot create a permit.
+    ///
+    /// # MCP
+    /// 2026-07-28 tools/call
+    ///
+    /// # Verification
+    /// Executable tests cover validation, denial and exact argument binding.
+    ///
+    /// # Example
+    /// let permit = catalog.prepare("stock.lookup", r#"{"sku":"A17"}"#, host(1), 10).unwrap();
+    pub fn prepare(&self, name: &str, arguments: &str, context: Context, now: u64) -> Result<Permit<'_>, Error> {
+        let value = json::decode(arguments).map_err(|_| Error::InvalidInput("json"))?;
+        self.prepare_decoded(name, Some(&value), context, now)
+    }
+
+    pub(super) fn prepare_decoded(&self, name: &str, arguments: Option<&Value<'_>>,
+                                  context: Context, now: u64) -> Result<Permit<'_>, Error> {
+        if context.tenant == 0 || context.subject == 0 || context.attempt == 0 || now >= context.deadline {
+            return Err(Error::Stale);
+        }
+        let entry = self.entries.iter().find(|e| e.tool.name == name).ok_or(Error::Unavailable)?;
+        let input = entry.input.decode(arguments).map_err(Error::InvalidInput)?;
+        let candidate = Candidate {
+            epoch: self.epoch, key: entry.tool.key, name: entry.tool.name, policy: entry.tool.policy,
+            context: &context, input: &input,
+        };
+        let expires = (self.authorize)(&candidate).ok_or(Error::Unavailable)?;
+        if now >= expires { return Err(Error::Stale); }
+        Ok(Permit { entry, context, input, checked_at: now, expires })
+    }
+}
+
+impl<'a> Permit<'a> {
+    pub(super) fn grant(&self) -> (&Context, u64) {
+        (&self.context, self.expires.min(self.context.deadline))
+    }
+
+    /// Consume this permit and check the bound handler's output.
+    ///
+    /// # Arguments
+    /// Supply a fresh reading of the same monotonic host clock.
+    ///
+    /// # Returns
+    /// A validated output record from the handler bound at registration.
+    ///
+    /// # Errors
+    /// A stale permit stops before entry. Handler and InvalidOutput errors may follow effects.
+    ///
+    /// # MCP
+    /// 2026-07-28 tools/call
+    ///
+    /// # Verification
+    /// Executable tests only. At-most-once execution across retries remains open.
+    ///
+    /// # Example
+    /// let output = permit.invoke(11).unwrap();
+    pub fn invoke(self, now: u64) -> Result<Record, Error> {
+        if self.context.cancelled() || now < self.checked_at || now >= self.expires || now >= self.context.deadline {
+            return Err(Error::Stale);
+        }
+        let output = (self.entry.tool.handler)(&self.context, &self.input).map_err(|_| Error::Handler)?;
+        self.entry.output.validate(&output).map_err(Error::InvalidOutput)?;
+        Ok(output)
+    }
+}
