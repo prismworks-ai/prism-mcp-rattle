@@ -114,6 +114,7 @@ fn pump<'a>(
             }
         }
         if let Some(permit) = driver.take() {
+            out.push(driver.milestone(2))?;
             jobs.send(permit).map_err(|_| ())?;
         }
         let event = match out.wait(driver.wait_ms())? {
@@ -131,7 +132,10 @@ fn pump<'a>(
                 out.bytes -= out.queued.remove(0).1;
             }
             Event::Frame(line) => out.push(driver.receive(&line)?)?,
-            Event::Done(result) => out.push(driver.finish(result)?)?,
+            Event::Done(result) => {
+                if result.is_ok() { out.push(driver.milestone(3))?; }
+                out.push(driver.finish(result)?)?;
+            }
         }
     }
 }

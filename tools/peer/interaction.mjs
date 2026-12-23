@@ -26,7 +26,10 @@ class Checked extends StdioClientTransport {
         await super.send(message);
     }
 }
-const io = new Checked({ command: 'python3', args: ['-I', join(root, 'launch.py'), '--interactions'], stderr: 'pipe' });
+const io = new Checked({
+    command: 'python3', args: ['-I', join(root, 'launch.py'), '--interactions'], stderr: 'pipe',
+    env: process.env.DOCKER_HOST?.startsWith('unix:///') ? { DOCKER_HOST: process.env.DOCKER_HOST } : undefined,
+});
 io.stderr.on('data', chunk => { log += chunk.toString(); });
 client.onerror = () => { errors++; };
 client.setRequestHandler('elicitation/create', async request => {

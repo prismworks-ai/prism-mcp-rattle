@@ -333,7 +333,7 @@ class ToolChecks(unittest.TestCase):
             self.assertEqual(len(actual.split(b"\n")) - 1, 72)
             protocol = bundle.extractfile("protocol.txt").read()
             self.assertEqual(protocol, protocol_cases.payload(self.files[verify.FIXTURES]))
-            self.assertEqual(protocol.count(b"\n"), 140)
+            self.assertEqual(protocol.count(b"\n"), 220)
 
     def test_reply_comparison_keeps_id_types_and_rejects_duplicate_fields(self):
         message = protocol_cases.message
@@ -350,7 +350,7 @@ class ToolChecks(unittest.TestCase):
         rows = list(protocol_cases.cases(fixtures))
         expected = "".join(f"op-{i}\t{case.rule}\t{case.path}\t{case.reply}\n"
                            for i, case in enumerate(rows, 1))
-        self.assertEqual(protocol_cases.check(fixtures, expected), 140)
+        self.assertEqual(protocol_cases.check(fixtures, expected), 220)
         for change in [
             expected.replace("op-1\t", "op-2\t", 1),
             expected.replace("/params/name", "/params/wrong", 1),
@@ -399,6 +399,11 @@ class ToolChecks(unittest.TestCase):
                 target.parent.mkdir(exist_ok=True, parents=True)
                 target.write_bytes(payload)
             with patch.object(verify, "ROOT", root):
+                schema = root / "docs/schema/schema.json"
+                schema.write_bytes(b"edited input")
+                with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                    verify.snapshot()
+                schema.write_bytes(self.files["docs/schema/schema.json"])
                 (root / "src/wire.rt").write_bytes(b"stale")
                 with self.assertRaisesRegex(ValueError, "different source"):
                     verify.snapshot()

@@ -1,6 +1,7 @@
 """Check the design fixtures against the pinned MCP definitions. No SDK runs here."""
 import hashlib
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -21,9 +22,37 @@ def pinned(path, digest):
     return data
 
 
-def main(path):
+def check_alignment(original):
+    # Only use the reviewed local generator. No user-supplied reference locations.
+    tool = HERE.parents[1] / "tools/schema/compare.mjs"
+    derived = json.loads(subprocess.check_output(["node", str(tool), "--emit"]))
+    Draft202012Validator.check_schema(derived)
+    cases = [
+        ("JSONValue", None, False, True),
+        ("JSONValue", [None, {"nested": [1.25]}], False, True),
+        ("JSONValue", 0.125, False, True),
+        ("ElicitResult", {"action": "accept", "content": {"n": 0.5}}, False, True),
+        ("ElicitResult", {"action": "accept", "content": {"n": None}}, False, False),
+        ("StringSchema", {"type": "string", "minLength": -1}, True, False),
+        ("Resource", {"name": "a", "uri": "stock://a", "size": -1}, True, False),
+        ("RequestId", 1.25, False, False),
+        ("ProgressToken", "abc", True, True),
+        ("ProgressToken", True, False, False),
+        ("ResultType", "future", True, True),
+        ("ResultType", None, False, False),
+    ]
+    for name, value, prior, expected in cases:
+        for document, valid in ((original, prior), (derived, expected)):
+            validator = Draft202012Validator({"$defs": document["$defs"], "$ref": "#/$defs/" + name})
+            require(validator.is_valid(value) == valid, "Unexpected schema behavior for " + name)
+    print(f"{len(cases)} independent alignment comparisons passed.")
+
+
+def main(path, aligned=False):
     pinned(HERE.parent / "schema" / "schema.ts", PIN["typescript"])
     schema = json.loads(pinned(path, PIN["jsonSchema"]))
+    if aligned:
+        check_alignment(schema)
     cases = json.loads((HERE / "stock.json").read_text(encoding="utf-8"))
     expected = {
         "discover": ("Discover", None),
@@ -76,6 +105,8 @@ def main(path):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        raise SystemExit("Usage: python3 check.py /path/to/pinned/schema.json")
-    main(Path(sys.argv[1]))
+    if len(sys.argv) > 2:
+        raise SystemExit("Usage: python3 check.py [path/to/pinned/schema.json | --aligned]")
+    aligned = sys.argv[1:] == ["--aligned"]
+    path = HERE.parent / "schema" / "schema.json" if aligned or len(sys.argv) == 1 else Path(sys.argv[1])
+    main(path, aligned)

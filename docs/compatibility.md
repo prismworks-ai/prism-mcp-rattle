@@ -14,7 +14,7 @@ Start with the modern driver. Add only the profile your peer needs. The default 
 Verify and extract [both preview archives](preview.md) side by side. From the source directory use Python 3.11+ and [Linux amd64 Docker](setup.md) on macOS, Linux or inside WSL 2. Run the native examples and the two host test modules without installing optional packages.
 
 ```sh
-runtime="../prism-mcp-rattle-0.1.0-preview.12-linux-amd64"
+runtime="../prism-mcp-rattle-0.1.0-preview.15-linux-amd64"
 python3 -m unittest tools.compat.test_legacy tools.compat.test_tasks
 python3 -m tools.compat "$runtime"
 ```
@@ -46,8 +46,8 @@ The example uses `org.example/labels/read` with revision `1`. Pass `{"key":"publ
 
 For the [interaction](interactions.md) example, configure the review handler first. `Driver::with_deprecated(true, true, true)` enables roots, sampling and logging respectively. The corresponding client settings are `Client::with_deprecated(true, true, Some("info"))`. Turn off unused booleans and pass `None` for no logs. Update exhaustive matches on `Challenge`, `Decision` and `Reply` when upgrading.
 
-- Inspect `Challenge::Roots` before supplying `Decision::Roots`. At most 16 distinct local `file:///` URIs are accepted. A root grants no file access.
-- Review `Challenge::Sample` as untrusted text with a requested token budget. The profile handles a single text prompt up to 1024 requested tokens. A host may supply `Decision::Sample` with model and text. No automatic model invocation.
+- Inspect `Challenge::Roots` before supplying `Decision::Roots`. At most 16 distinct local `file:///` URIs are accepted. The decoder checks an optional display name and discards it. A root grants no file access.
+- Review `Challenge::Sample` as untrusted text with a requested token budget. The profile handles a single text prompt up to 1024 requested tokens. A host may supply `Decision::Sample` with model and text. The decoder checks and discards an optional `stopReason`. Both optional strings must be nonempty and at most 4,096 bytes. No automatic model invocation.
 - The example can emit an informational admission notice when no progress token is present. `Client::drain_logs` returns at most eight buffered messages, each at most 4096 bytes. Do not forward peer data to telemetry without review.
 
 ## Defer a tool

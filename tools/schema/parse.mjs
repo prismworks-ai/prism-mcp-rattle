@@ -1,4 +1,4 @@
-import ts from "typescript";
+import ts from "typescript-ast";
 
 const primitives = new Map(["String", "Number", "Boolean", "Any", "Unknown"]
   .map(name => [ts.SyntaxKind[name + "Keyword"], name.toLowerCase()]));

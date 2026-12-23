@@ -77,6 +77,26 @@ class Policy:
             return 401, 0
 
 
+def authorization_url(endpoint, client_id, callback, resource, scope):
+    """Build a fresh S256 transaction after the host has validated its endpoints."""
+    client = OAuth2Client(None, client_id=client_id, redirect_uri=callback,
+                          scope=scope, code_challenge_method="S256", token_endpoint_auth_method="none")
+    verifier = secrets.token_urlsafe(48)
+    url, state = client.create_authorization_url(endpoint, resource=resource, code_verifier=verifier,
+                                                 state=secrets.token_urlsafe(32))
+    return url, state, verifier
+
+
+def callback_fields(redirect, callback, state):
+    require(len(redirect) <= 8192)
+    prefix, _, query = redirect.partition("?")
+    require(prefix == callback and "#" not in query)
+    fields = unique(parse_qsl(query, keep_blank_values=True, strict_parsing=True, max_num_fields=8))
+    require("error" not in fields and fields.get("code"))
+    require(secrets.compare_digest(fields.get("state", "").encode(), state.encode()))
+    return fields
+
+
 class Login:
     """Host supplies trusted pins and mediates browser consent. Never follow a peer URL."""
     def __init__(self, base, issuer, tls, client_id, callback):
@@ -108,22 +128,16 @@ class Login:
                     meta.get("authorization_response_iss_parameter_supported") is True and
                     isinstance(meta.get("code_challenge_methods_supported"), list) and
                     "S256" in meta["code_challenge_methods_supported"])
-        client = OAuth2Client(None, client_id=self.client_id, redirect_uri=self.callback,
-                              scope=SCOPE, code_challenge_method="S256", token_endpoint_auth_method="none")
-        verifier = secrets.token_urlsafe(48)
-        url, state = client.create_authorization_url(meta["authorization_endpoint"], resource=self.resource,
-                                                     code_verifier=verifier, state=secrets.token_urlsafe(32))
+        url, state, verifier = authorization_url(meta["authorization_endpoint"], self.client_id,
+                                                 self.callback, self.resource, SCOPE)
         self.pending = (state, verifier, self.issuer, time.monotonic() + 120)
         return url
 
     async def finish(self, redirect):
         pending, self.pending = self.pending, None
-        require(pending and time.monotonic() < pending[3] and len(redirect) <= 8192)
-        prefix, _, query = redirect.partition("?")
-        require(prefix == self.callback and "#" not in query)
-        fields = unique(parse_qsl(query, keep_blank_values=True, strict_parsing=True, max_num_fields=8))
-        require("error" not in fields and fields.get("iss") == pending[2] == self.issuer and fields.get("code"))
-        require(secrets.compare_digest(fields.get("state", "").encode(), pending[0].encode()))
+        require(pending and time.monotonic() < pending[3])
+        fields = callback_fields(redirect, self.callback, pending[0])
+        require(fields.get("iss") == pending[2] == self.issuer)
         form = {"grant_type": "authorization_code", "code": fields["code"], "redirect_uri": self.callback,
                 "client_id": self.client_id, "resource": self.resource, "code_verifier": pending[1]}
         async with session() as http:

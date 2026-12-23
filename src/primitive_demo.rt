@@ -283,6 +283,11 @@ fn failures() {
         let frame = client.take_frame().unwrap();
         let reply = driver.receive(&frame).unwrap().unwrap();
         assert!(!reply.contains("private") && driver.idle());
+        if let Operation::Read(uri) = &op {
+            let error = json::decode(&reply).unwrap();
+            let data = error.get("error").unwrap().get("data").unwrap();
+            assert_eq!(data.text("uri"), Some(uri.as_str()));
+        }
         expect(client.receive(&reply).unwrap().unwrap().result, None);
     }
     let id = client.request(&Operation::Read(GUIDE.to_string()), 5000).unwrap();
@@ -356,7 +361,14 @@ fn admission_checks() {
     let operation =
         wire::operation(&crate::wire::describe(label).unwrap().method, &json::decode(&raw).unwrap()).unwrap();
     assert_eq!(operation, complete);
+    let read = Operation::Read(ITEM.to_string());
+    let empty = json::decode(r#"{"contents":[]}"#).unwrap();
+    assert_eq!(wire::answer(&read, &empty).unwrap(), Answer::Read(vec![]));
+    assert!(wire::encode(&read, &Answer::Read(vec![])).is_ok());
     for (op, body) in [
+        (Operation::Read(ITEM.to_string()), "{}"),
+        (Operation::Read(ITEM.to_string()), r#"{"contents":null}"#),
+        (Operation::Read(ITEM.to_string()), r#"{"contents":[{"uri":"stock://other","text":"x"}]}"#),
         (Operation::Resources, r#"{"resources":[{"name":"a","uri":"stock://a"},{"name":"b","uri":"stock://a"}]}"#),
         (Operation::Templates, r#"{"resourceTemplates":[{"name":"a","uriTemplate":"stock://a/{bad"}]}"#),
         (Operation::Prompts, r#"{"prompts":[{"name":"p","arguments":[{"name":"a","required":"false"}]}]}"#),

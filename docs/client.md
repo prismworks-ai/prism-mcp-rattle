@@ -1,5 +1,7 @@
 # Use the Rattle client
 
+For the separate HTTP test profile, see [client conformance](conformance.md#run-the-client-scenarios). Its synthetic authorization host and automatic form answers are for local testing only.
+
 The client supports MCP `2026-07-28` with a direct contract or a discovered definition. The [compatibility guide](compatibility.md) covers `Reply::Extension`, discovery requirements and explicit legacy sessions. From the source root after [Docker setup](setup.md), run the following on macOS, Linux or Windows under WSL 2.
 
 ```sh

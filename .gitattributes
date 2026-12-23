@@ -1,3 +1,4 @@
 # Preserve byte-stable schema pins, generated artifacts and proof inputs.
 * text=auto eol=lf
 docs/schema/schema.ts -text
+docs/schema/schema.json -text whitespace=-blank-at-eof

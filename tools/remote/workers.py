@@ -7,8 +7,9 @@ from collections import Counter
 from tools import launch
 from .wire import LIMIT, decode, encode, line, require
 
-MODES = ("--stdio-extensions", "--stdio-deprecated", "--stdio", "--stdio-peer", "--stdio-interactions", "--stdio-wait",
-         "--client", "--client-interactions", "--client-cancel", "--client-peer-discovery-first")
+MODES = ("--check-add", "--check-meta", "--check-offline", "--check-headers", "--check-custom",
+         "--check-invalid", "--check-rounds", "--check-auth", "--stdio-conformance", "--stdio-extensions", "--stdio-deprecated", "--stdio", "--stdio-peer",
+         "--stdio-interactions", "--stdio-wait", "--client", "--client-interactions", "--client-cancel", "--client-peer-discovery-first")
 
 
 class Worker:
@@ -24,8 +25,11 @@ class Worker:
     def example(cls, binary, mode, counts=None):
         require(mode in MODES)
         cmd = launch.command(binary)
-        require(cmd[-1].endswith(" --stdio"))
-        cmd[-1] = cmd[-1].removesuffix("--stdio") + mode
+        suffix = "exec /tmp/stock --stdio"
+        require(cmd[-1].endswith(suffix))
+        # The attached Docker CLI may disconnect before a fixture exits.
+        deadline = "timeout -s KILL 30 " if mode.startswith("--check-") else ""
+        cmd[-1] = cmd[-1].removesuffix(suffix) + f"exec {deadline}/tmp/stock {mode}"
         return cls(cmd, binary, counts)
 
     async def start(self):
@@ -124,13 +128,16 @@ def key(params):
 
 
 class Pool:
-    """One immutable principal per pool. Idle continuations count against capacity."""
-    def __init__(self, factory, capacity=4):
-        require(1 <= capacity <= 8)
+    """One principal. The optional reserve lets held state coexist with active work."""
+    def __init__(self, factory, capacity=4, *, continuation_slots=0):
+        require(type(capacity) is int and type(continuation_slots) is int
+                and 1 <= capacity <= 8 and 0 <= continuation_slots <= 8 - capacity)
+        self.limit = capacity + continuation_slots
         self.factory, self.capacity = factory, capacity
         self.held = {}
         self.live = set()
         self.closing = set()
+        self.waiting = set()
         self.draining = False
         self.bound = False
         self.counts = Counter()
@@ -139,37 +146,79 @@ class Pool:
         require(not self.bound and not self.draining)
         self.bound = True
 
+    @property
+    def active(self):
+        return len(self.live) - len(self.held) - len(self.closing)
+
+    def measure(self):
+        for name, value in (("live", len(self.live)), ("held", len(self.held)),
+                            ("closing", len(self.closing)),
+                            ("active", self.active)):
+            self.counts["peak_" + name] = max(value, self.counts["peak_" + name])
+
     def retire(self, worker):
         async def close():
             try:
                 await worker.close()
             finally:
                 self.live.discard(worker)
+                self.closing.discard(asyncio.current_task())
         task = asyncio.create_task(close())
         self.closing.add(task)
-        task.add_done_callback(self.closing.discard)
+        self.measure()
+        return task
 
     def discard(self, handle):
-        worker, _, _ = self.held.pop(handle)
-        self.retire(worker)
+        worker, timer, _ = self.held.pop(handle)
+        timer.cancel()
+        return self.retire(worker)
+
+    def reclaimable(self):
+        return bool(self.closing - self.waiting) or any(k == "cursor" for k, _ in self.held)
+
+    async def room(self):
+        # At most one waiter per retiring worker. Prefer a closing child over
+        # invalidating the oldest idle read cursor. Never evict requestState.
+        task = next(iter(self.closing - self.waiting), None)
+        if task is None:
+            cursor = next((h for h in self.held if h[0] == "cursor"), None)
+            if cursor is None:
+                raise Busy
+            task = self.discard(cursor)
+            self.counts["reclaimed_cursors"] += 1
+        self.waiting.add(task)
+        try:
+            async with asyncio.timeout(3):
+                await asyncio.shield(task)
+        except TimeoutError:
+            raise Busy from None
+        finally:
+            self.waiting.discard(task)
+        if self.draining or self.active >= self.capacity or len(self.live) >= self.limit:
+            raise Busy
 
     @contextlib.asynccontextmanager
     async def lease(self, request, expires):
         if self.draining:
             raise Busy
         handle = key(request["params"])
+        if handle is not None and handle not in self.held:
+            raise Stale
+        if self.active >= self.capacity:
+            raise Busy
         if handle is None:
-            if len(self.live) >= self.capacity:
-                raise Busy
+            if expires <= time.time():
+                raise Stale
+            if len(self.live) >= self.limit:
+                await self.room()
             worker = self.factory(self.counts)
             self.live.add(worker)
             self.counts["started"] += 1
         else:
-            if handle not in self.held:
-                raise Stale
             worker, timer, original_expiry = self.held.pop(handle)
             timer.cancel()
             expires = min(expires, original_expiry)
+        self.measure()
         keep = False
         try:
             if expires <= time.time():
@@ -187,6 +236,7 @@ class Pool:
                         if not self.draining and lifetime > 0:
                             timer = asyncio.get_running_loop().call_later(lifetime, self.discard, (name, token))
                             self.held[(name, token)] = (worker, timer, expires)
+                            self.measure()
                             keep = True
                         break
         finally:
@@ -195,12 +245,17 @@ class Pool:
 
     async def close(self):
         self.draining = True
-        for worker, timer, _ in self.held.values():
-            timer.cancel()
-            self.retire(worker)
-        self.held.clear()
+        for handle in list(self.held):
+            self.discard(handle)
         if self.closing:
             await asyncio.gather(*tuple(self.closing))
+
+
+def conformance_pool(binary):
+    # Some probes intentionally leave a challenge unanswered. Keep the same
+    # four-call limit with space for up to four additional idle continuations.
+    return Pool(lambda counts: Worker.example(binary, "--stdio-conformance", counts),
+                capacity=4, continuation_slots=4)
 
 
 class Replicas:
@@ -223,11 +278,13 @@ class Replicas:
             if len(owners) != 1:
                 raise Stale
             return owners[0].lease(request, expires)
-        for i in (self.turn, 1 - self.turn):
-            pool = self.pools[i]
-            if not pool.draining and len(pool.live) < pool.capacity:
-                self.turn = 1 - i
-                return pool.lease(request, expires)
+        for reclaim in (False, True):
+            for i in (self.turn, 1 - self.turn):
+                pool = self.pools[i]
+                if (not pool.draining and pool.active < pool.capacity
+                        and (len(pool.live) < pool.limit or (reclaim and pool.reclaimable()))):
+                    self.turn = 1 - i
+                    return pool.lease(request, expires)
         raise Busy
 
     async def close(self):

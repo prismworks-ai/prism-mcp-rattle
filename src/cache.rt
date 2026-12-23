@@ -184,10 +184,7 @@ impl Cache {
         if !save {
             return Ok(());
         }
-        let ttl = match result.get("ttlMs") {
-            Some(Value::Number(raw)) => raw.parse::<u64>().unwrap_or(0).min(86_400_000),
-            _ => 0,
-        };
+        let ttl = crate::response::ttl(result).unwrap_or(0).min(86_400_000);
         if ttl == 0 {
             return Ok(());
         }

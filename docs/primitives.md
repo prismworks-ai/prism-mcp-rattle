@@ -2,6 +2,10 @@
 
 The [Rattle example](../src/primitive_demo.rt) serves a guide, a template for individual stock records and a prompt with a required SKU. Both the [client](client.md) and [server](server.md) use the same content types. The example uses synthetic data and never opens a URI.
 
+A successful read may return `"contents": []`. Both roles require an array and check that each returned item matches the requested URI. Missing or null `contents` fails validation.
+
+A failed read of an unknown or unauthorized resource returns `-32602` with the requested `data.uri`. Both cases use the same error. Treat error payloads as sensitive and keep URI values out of logs.
+
 ## Try a request
 
 After [Docker setup](setup.md), run `python3 tools/client.py` for a supervised round trip through all six operations and both completion targets. To inspect individual JSON replies, run the following in a terminal at the project root.

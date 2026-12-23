@@ -53,6 +53,8 @@ async function session(mode: 'direct' | 'discovery-first') {
     });
     const transport = new ObservedStdio({
         command: 'python3', args: ['tools/serve.py', '--peer'], cwd: root, stderr: 'pipe',
+        // Forward a local Docker socket override to the source builder.
+        env: process.env.DOCKER_HOST?.startsWith('unix:///') ? { DOCKER_HOST: process.env.DOCKER_HOST } : undefined,
     });
     let log = '';
     transport.stderr!.on('data', (chunk: Buffer) => { log += chunk.toString('utf8'); });

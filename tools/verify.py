@@ -19,7 +19,7 @@ import wire_cases
 ROOT = Path(__file__).resolve().parents[1]
 PIN = json.loads((ROOT / "toolchain.json").read_text())
 REPORT = ROOT / "build/evidence.json"
-SOURCES = ("src/extensions.rt", "src/deprecated.rt", "src/extension_tests.rt", "src/interactions.rt", "src/rounds.rt", "src/streams.rt", "src/interaction_tests.rt",
+SOURCES = ("src/conformance_client.rt", "src/conformance.rt", "src/extensions.rt", "src/deprecated.rt", "src/extension_tests.rt", "src/interactions.rt", "src/rounds.rt", "src/streams.rt", "src/interaction_tests.rt",
            "src/paging.rt", "src/cache.rt", "src/paging_tests.rt",
            "src/primitive_demo.rt", "src/primitives.rt", "src/primitive_wire.rt", "src/primitive_service.rt", "src/template.rt",
            "src/schema_tests.rt", "src/schema_eval.rt", "src/schema_rules.rt", "src/schema_uri.rt",
@@ -30,7 +30,7 @@ SOURCES = ("src/extensions.rt", "src/deprecated.rt", "src/extension_tests.rt", "
            "src/wire.rt", "src/framing.rt", "src/stock.rt", "proofs/Lib.antt")
 FIXTURES = "docs/examples/stock.json"
 INPUTS = (*SOURCES, draft_cases.FIXTURE, draft_cases.LICENSE, "tools/draft_cases.py", "tools/unicode_classes.py", FIXTURES, "tools/client_cases.py", "tools/client.py", "tools/server_cases.py", "tools/serve.py", "tools/protocol_cases.py", "tools/wire_cases.py", "src/lib.rt",
-          "docs/schema/pin.json", "docs/schema/schema.ts", "toolchain.json", "tools/verify.py")
+          "docs/schema/pin.json", "docs/schema/schema.ts", "docs/schema/schema.json", "toolchain.json", "tools/verify.py")
 TARGET = "prism_mcp_rattle"
 CONTROLS = {
     "registration": ("permits_stock", "registered && permitted", "permitted"),
@@ -79,7 +79,8 @@ def snapshot():
         raise ValueError("Toolchain changed while preparing the build")
     schema_pin = json.loads(files["docs/schema/pin.json"])
     source_hash = hashlib.sha256(files["docs/schema/schema.ts"]).hexdigest()
-    if source_hash != schema_pin["typescript"]:
+    if (source_hash != schema_pin["typescript"] or
+            hashlib.sha256(files["docs/schema/schema.json"]).hexdigest() != schema_pin["jsonSchema"]):
         raise ValueError("Schema digest mismatch. Review docs/schema/pin.json")
     if f"//! Source SHA-256 {source_hash}".encode() not in files["src/wire.rt"].splitlines():
         raise ValueError("Generated wire descriptors have a different source. See docs/schema/README.md")

@@ -1,0 +1,146 @@
+//! Synthetic loopback client for the pinned MCP referee. Only the host sees HTTP or OAuth.
+#![dialect(Rust)]
+
+use crate::catalog::Scalar;
+use crate::client::{Client, Contract, Error, Reply};
+use crate::interactions::{Challenge, Decision};
+use crate::primitives::{Answer, Operation};
+
+const TIMEOUT: u64 = 20000;
+
+fn receive(client: &mut Client, id: u64) -> Result<Reply, Error> {
+    let event = client.next_event()?.ok_or(Error::Transport)?;
+    assert_eq!(event.id, id);
+    event.result
+}
+
+fn call(client: &mut Client, tools: &[Contract], name: &str, args: &str) -> u64 {
+    let tool = tools.iter().find(|t| t.name() == name).expect("missing fixture tool");
+    client.call_json(tool, args, TIMEOUT, false).unwrap()
+}
+
+fn complete(client: &mut Client, tools: &[Contract], name: &str, args: &str) {
+    let id = call(client, tools, name, args);
+    assert!(matches!(receive(client, id).unwrap(), Reply::Text(_)));
+}
+
+fn headers(client: &mut Client, tools: &[Contract]) {
+    for name in ["test_headers", "my-hyphenated-tool"] {
+        complete(client, tools, name, "{}");
+    }
+    let id = client.request(&Operation::Resources, TIMEOUT).unwrap();
+    let Reply::Answer(Answer::Resources(entries)) = receive(client, id).unwrap() else { panic!("resources"); };
+    assert_eq!(entries.len(), 2);
+    for entry in entries {
+        let id = client.request(&Operation::Read(entry.uri), TIMEOUT).unwrap();
+        let Reply::Answer(Answer::Read(items)) = receive(client, id).unwrap() else { panic!("read"); };
+        assert!(items.is_empty());
+    }
+    let id = client.request(&Operation::Prompts, TIMEOUT).unwrap();
+    assert!(matches!(receive(client, id).unwrap(), Reply::Answer(Answer::Prompts(_))));
+    let op = Operation::Get("test_prompt".to_string(), vec![]);
+    let id = client.request(&op, TIMEOUT).unwrap();
+    assert!(matches!(receive(client, id).unwrap(), Reply::Answer(Answer::Prompt(..))));
+}
+
+fn rounds(client: &mut Client, tools: &[Contract]) {
+    for name in ["test_mrtr_echo_state", "test_mrtr_no_state"] {
+        let id = call(client, tools, name, "{}");
+        let Reply::Input(questions) = receive(client, id).unwrap() else { panic!("expected input"); };
+        let [(key, Challenge::Form(..))] = questions.as_slice() else { panic!("expected form"); };
+        assert_eq!(key, "confirm");
+        if name == "test_mrtr_echo_state" {
+            complete(client, tools, "test_mrtr_unrelated", "{}");
+        }
+        let answer = Decision::Submit(vec![("confirmed".to_string(), Scalar::Boolean(true))]);
+        let retry = client.respond(id, vec![(key.clone(), answer)]).unwrap();
+        assert_ne!(id, retry);
+        assert!(matches!(receive(client, retry).unwrap(), Reply::Text(_)));
+    }
+    // A pinned modern client must not silently downgrade an untagged reply.
+    let id = call(client, tools, "test_mrtr_no_result_type", "{}");
+    assert!(matches!(receive(client, id), Err(Error::Malformed)));
+}
+
+// The public event exposes the protocol code. Use the in-memory API to
+// also inspect the correlated version list before one read-only retry.
+fn metadata() {
+    use crate::json::{self, Value};
+    use std::io::Read;
+    let mut client = Client::new();
+    let mut input = std::io::stdin().lock().bytes();
+    let mut decoder = crate::framing::Lines::new();
+    for attempt in 0..2 {
+        let id = client.list(TIMEOUT).unwrap();
+        crate::stdio::send(Some(client.take_frame().unwrap())).unwrap();
+        let frame = loop {
+            let byte = input.next().unwrap().unwrap();
+            if let Some(frame) = decoder.push(byte).unwrap() { break frame; }
+        };
+        let event = client.receive(&frame).unwrap().unwrap();
+        assert_eq!(id, event.id);
+        match event.result {
+            Ok(Reply::Tools(_)) => return,
+            Err(Error::Protocol(-32022)) if attempt == 0 => {
+                let body = json::decode(&frame).unwrap();
+                let data = body.get("error").unwrap().get("data").unwrap();
+                let Some(Value::Array(versions)) = data.get("supported") else { panic!("no versions"); };
+                assert!(versions.iter().any(|v| matches!(v, Value::Text(s) if s == crate::wire::REVISION)));
+            }
+            _ => panic!("list negotiation failed"),
+        }
+    }
+}
+
+// The HTTP host can reject an issuer or scope before delivering an MCP
+// reply. EOF is then expected. Retire the pending ID and close both pipes.
+fn protected(client: &mut Client) -> Result<(), Error> {
+    let list = client.list(TIMEOUT)?;
+    let Reply::Tools(tools) = receive(client, list)? else { return Err(Error::Malformed); };
+    let tool = tools.iter().find(|t| t.name() == "test-tool").ok_or(Error::Unsupported)?;
+    let id = client.call_json(tool, "{}", TIMEOUT, false)?;
+    match receive(client, id)? {
+        Reply::Text(_) => Ok(()),
+        _ => Err(Error::Malformed),
+    }
+}
+
+pub(super) fn run(mode: &str) {
+    if mode == "--check-meta" { return metadata(); }
+    let mut client = Client::stdio().unwrap();
+    if mode == "--check-auth" {
+        let result = protected(&mut client);
+        client.close();
+        if result.is_err() { std::process::exit(1); }
+        return;
+    }
+    if mode == "--check-rounds" {
+        client = client.with_elicitation(true, vec![]).unwrap();
+    }
+    let id = client.list(TIMEOUT).unwrap();
+    let result = receive(&mut client, id);
+    if mode == "--check-offline" {
+        // Compilation rejects a network reference without fetching its target.
+        assert!(matches!(result, Err(Error::Schema(_))));
+        assert!(client.close().is_empty());
+        return;
+    }
+    let Reply::Tools(tools) = result.unwrap() else { panic!("expected tool list"); };
+    match mode {
+        "--check-add" => complete(&mut client, &tools, "add_numbers", r#"{"a":2,"b":3}"#),
+        "--check-headers" => headers(&mut client, &tools),
+        "--check-rounds" => rounds(&mut client, &tools),
+        "--check-invalid" => {
+            assert_eq!(tools.len(), 1);
+            complete(&mut client, &tools, "valid_tool", r#"{"region":"east"}"#);
+        }
+        "--check-custom" => {
+            complete(&mut client, &tools, "test_custom_headers",
+                r#"{"region":"east","priority":7,"query":"demo","debug":true,"verbose":false,"empty_val":"","method_val":"find","float_val":1.25,"non_ascii_val":"Montréal","whitespace_val":" both ","leading_space_val":" left","trailing_space_val":"right ","internal_space_val":"one two","control_char_val":"a\u0001b","crlf_val":"a\r\nb","tab_val":"\tvalue"}"#);
+            complete(&mut client, &tools, "test_custom_headers_null",
+                r#"{"region":"west","priority":0,"query":"demo"}"#);
+        }
+        _ => panic!("unknown client profile"),
+    }
+    assert!(client.close().is_empty());
+}

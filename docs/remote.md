@@ -10,7 +10,7 @@ Start from the [source package and matching extracted Linux runtime](preview.md)
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install --require-hashes -r tools/remote/requirements.txt
-runtime="../prism-mcp-rattle-0.1.0-preview.12-linux-amd64"
+runtime="../prism-mcp-rattle-0.1.0-preview.15-linux-amd64"
 python -I "$runtime/launch.py" --check
 python -m unittest tools.remote.test_remote
 python -m tools.remote "$runtime"
@@ -75,9 +75,9 @@ Use `Driver::serve_stdio` in the Rattle server and `Client::stdio` in the client
 1. The [client](../tools/remote/client.py) opens one POST per message. It requests JSON and request-scoped SSE and rejects redirects, compressed responses, unrelated events and truncated streams. Each call keeps its own ID. Stdio cancellation closes that request. No tool call is retried automatically.
 2. The [HTTP edge](../tools/remote/server.py) checks the literal Host and any Origin, authenticates the protected endpoint, limits body reads, rejects duplicate JSON members and validates mirrors. A request missing [required metadata](https://modelcontextprotocol.io/specification/2026-07-28/basic) returns HTTP 400 and `-32602` before worker selection. With valid metadata, missing, extra or mismatched mirrors produce HTTP 400 and `-32020`. An unsupported revision gives 400 and `-32022`. Unknown RPC methods return 404 and `-32601`. Accepted notifications return an empty 202 and have no effects. GET on `/mcp` returns 405.
 3. [Mirrors](../tools/remote/wire.py) derive from the request body. For annotated tools supply `schemas` keyed by tool name at setup. Match the exact input schema and member order of the Rattle registration with only `x-mcp-header` added. The edge checks this on listing. Direct callers must preload matching schemas or list first. A discovered client excludes malformed annotations, consumes valid annotations and passes the validation schema to Rattle. Nested static property paths, strings, safe integers, booleans, absent values, nulls and UTF-8 Base64 sentinels are covered. Never mirror secrets. Headers can appear in intermediary logs.
-4. Only the JSON message reaches the worker. After parsing, the host flattens physical line breaks and preserves number tokens. An HTTP bearer token is never copied to MCP metadata. A progress notification or subscription acknowledgement selects SSE. The final JSON-RPC response ends the stream. Disconnect requests cooperative cancellation. Reconcile any uncertain effects before issuing new work.
+4. Only the JSON message reaches the worker. After parsing, the host flattens physical line breaks and preserves number tokens. An HTTP bearer token is never copied to MCP metadata. A progress notification, requested log message or subscription acknowledgement selects SSE. The final JSON-RPC response ends the stream. Disconnect requests cooperative cancellation. Reconcile any uncertain effects before issuing new work.
 
-See the [external conformance results](stability.md#external-conformance-results) before relying on this profile. Unused cursors can fill the worker pool until they expire.
+See the [external conformance results](stability.md#external-conformance-results) before relying on this profile. Use `--serve-conformance` only for the [dedicated synthetic suite](conformance.md). The default `--serve` continues to expose the paged stock catalog. The [client suite](conformance.md#run-the-client-scenarios) adds a separate synthetic HTTP authorization host for the referee. Its automatic consent and plain HTTP exchanges are restricted to test fixtures.
 
 ## Identity and failure recovery
 
@@ -86,8 +86,8 @@ The [protected profile](../tools/remote/auth.py) pins one loopback issuer, one r
 | Resource | Research limit and behavior |
 | --- | --- |
 | Ingress | Eight concurrent body reads, five seconds each. 32 KiB header budget, 1 MiB JSON, 65,536 values. Individual mirrored values up to 4,096 encoded characters. |
-| Work | Four workers by default, configurable from one to eight per pool. Admission includes active, paused and retiring workers. Full pools return 503. Each operation has up to 30 seconds, bounded by token expiry. |
-| Continuations | A cursor or input request keeps its own worker, capped at 60 or 120 seconds respectively and by original credential expiry. The [Rattle limits](interactions.md) can expire earlier. Never move a pending operation between pools. |
+| Work | Four active calls and four total workers by default. A host may add `continuation_slots` to the total, up to eight workers including active, held and closing children. The active limit still applies to retries. When full, wait up to three seconds for one retiring child or reclaim the oldest idle cursor. A waiter never shares a closing child with another waiter. Return 503 on overload. Each operation has up to 30 seconds, bounded by token expiry. |
+| Continuations | A cursor or input request keeps its own worker, capped at 60 or 120 seconds respectively and by original credential expiry. The [Rattle limits](interactions.md) can expire earlier. An evicted cursor returns `-32602`. Restart listing and discard the partial snapshot. A pending `requestState` stays with its owner and is never evicted to make room. |
 | Output | 256 frames and 4 MiB per SSE exchange. Two seconds per server write. Client reads time out after 15 seconds of inactivity. An incomplete stream fails the operation. |
 | Teardown | Two seconds for cooperative worker close before terminating the child. Keep an external supervisor for process trees, Docker outages and uncooperative code. |
 

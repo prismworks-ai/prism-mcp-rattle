@@ -1,5 +1,6 @@
 import { pathToFileURL } from "node:url";
 import { readFileSync } from "node:fs";
+import { alignedSchema, review } from "./alignment.mjs";
 import { inventory, pinned } from "./inventory.mjs";
 
 // Structural review only. This does not implement a JSON Schema validator.
@@ -92,16 +93,30 @@ export function compare({ model, resolved }, definitions) {
   return findings.sort();
 }
 
+export function align(source, schema) {
+  const findings = compare(source, schema.$defs);
+  const decisions = review(findings);
+  const aligned = alignedSchema(source, schema);
+  return { findings, decisions, aligned };
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
-    if (process.argv.length !== 3) throw Error("Usage: node compare.mjs /path/to/schema.json");
+    const [arg, ...rest] = process.argv.slice(2);
+    if (rest.length || (arg?.startsWith("-") && arg !== "--emit"))
+      throw Error("Usage: node compare.mjs [path/to/schema.json | --emit]");
     const read = name => readFileSync(new URL("../../docs/schema/" + name, import.meta.url));
     const pin = JSON.parse(read("pin.json"));
     const source = inventory(read("schema.ts"), pin);
-    const schema = JSON.parse(pinned(readFileSync(process.argv[2]), pin.jsonSchema, "schema.json"));
-    const findings = compare(source, schema.$defs);
-    console.log("Structural comparison complete.", findings.length, "differences for review.");
-    for (const finding of findings) console.log("  " + finding);
+    const bytes = arg && arg !== "--emit" ? readFileSync(arg) : read("schema.json");
+    const schema = JSON.parse(pinned(bytes, pin.jsonSchema, "schema.json"));
+    const { findings, decisions, aligned } = align(source, schema);
+    if (arg === "--emit") {
+      console.log(JSON.stringify(aligned, null, 2));
+    } else {
+      console.log("Structural comparison complete.", findings.length, "reviewed differences, 0 unclassified.");
+      for (const finding of findings) console.log("  " + finding + " -> " + decisions.get(finding));
+    }
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;

@@ -1,7 +1,7 @@
 {
   "baseline": "0.1.0-preview.9",
   "baseline_sha256": "5cb9308310aec86fd20ac45795b4922d93e0a313c7bce14fe267ca5a19d586ce",
-  "candidate": "0.1.0-preview.12",
+  "candidate": "0.1.0-preview.15",
   "exports": {
     "catalog::Candidate": "pub struct Candidate<'a> { pub epoch: u64, pub key: u64, pub name: &'a str, pub policy: &'a str, pub context: &'a Context, pub input: &'a Record, }",
     "catalog::Catalog": "pub struct Catalog<'a> // opaque",

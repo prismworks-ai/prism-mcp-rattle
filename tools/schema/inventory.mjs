@@ -1,4 +1,4 @@
-import ts from "typescript";
+import ts from "typescript-ast";
 import { createHash } from "node:crypto";
 import { parse } from "./parse.mjs";
 

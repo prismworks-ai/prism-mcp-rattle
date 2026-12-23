@@ -125,10 +125,13 @@ fn check_input(request: &Request<'_>, result: &Value<'_>) -> Result<(), Diagnost
     }
 }
 
+pub(super) fn ttl(result: &Value<'_>) -> Option<u64> {
+    let Value::Number(raw) = result.get("ttlMs")? else { return None; };
+    crate::decimal::Decimal::natural(raw)
+}
+
 fn cache_fields(result: &Value<'_>) -> bool {
-    matches!(result.text("cacheScope"), Some("public" | "private"))
-        && matches!(result.get("ttlMs"), Some(Value::Number(s))
-            if s.bytes().all(|b| b.is_ascii_digit()))
+    matches!(result.text("cacheScope"), Some("public" | "private")) && ttl(result).is_some()
 }
 
 fn complete<'a>(request: &Request<'_>, result: &'a Value<'a>) -> Result<Outcome<'a>, Diagnostic> {

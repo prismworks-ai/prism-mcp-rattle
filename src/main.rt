@@ -2,6 +2,8 @@
 #![dialect(Rust)]
 
 mod client;
+mod conformance;
+mod conformance_client;
 mod deprecated;
 mod extensions;
 mod extension_tests;
@@ -116,6 +118,10 @@ fn check_wire() {
 
 fn main() {
     match std::env::args().nth(1).as_deref() {
+        Some(mode @ ("--check-add" | "--check-meta" | "--check-offline" | "--check-headers" |
+                     "--check-custom" | "--check-invalid" | "--check-rounds" | "--check-auth")) =>
+            return conformance_client::run(mode),
+        Some("--stdio-conformance") => return conformance::run(),
         Some("--stdio-extensions") => return extension_tests::serve(false),
         Some("--stdio-deprecated") => return extension_tests::serve(true),
         Some("--client-interactions") => return interaction_tests::client(),

@@ -62,7 +62,7 @@ Collect bounded counters by method class, revision, transport, outcome and rule.
 
 Test cold and warm runs, mixed request sizes, one slow tenant, continuous cancellations, slow consumers and abrupt worker loss. Increase load until rejection begins. Record the last sustained healthy rate and drain time. A trial fails on any unauthorized entry, cross-tenant delivery, unbounded queue growth or silent duplicate execution. Establish latency targets from the measured profile before making performance claims.
 
-See the [bounded load and rollback drill](stability.md#reproduce-the-review) for local evidence. In the shared conformance run, unconsumed pages could hold all four worker slots. Monitor held slots alongside in-flight requests. Keep admission bounded and fail closed when capacity is exhausted.
+See the [bounded load and rollback drill](stability.md#reproduce-the-review) for local evidence. Monitor active, held and closing workers, reclaimed cursors and busy responses. On a stale page restart listing from the beginning. Never replay a tool call on loss of state. Run the [client and server suites](conformance.md) on matching archive pairs and inspect warnings and skips.
 
 ## CI and release controls
 

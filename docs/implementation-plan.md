@@ -1,8 +1,18 @@
 # Implementation plan
 
-**Current state** · The P1 wire prototype, [P2.1 catalog](catalog.md), [P2.2 server](server.md), [P2.3 TypeScript peer](peer.md), [P2.4 preview packages](preview.md), [P3.1 client](client.md), [P3.2 bidirectional peer tests](peer.md), [P3.3 developer kit](developer-experience.md#build-a-local-app), [P4.1 JSON Schema](json-schema.md), [P4.2 synchronous primitives](primitives.md), [P4.3 pagination and caching](pagination.md), [P5 interactions](interactions.md), [P6 loopback HTTP](remote.md) and [P7 optional compatibility](compatibility.md) have passed local tests. [P8](stability.md) keeps the SDK in research preview. Wire review and two P0 qualification checks remain open. The [checked stock decision](verification.md), [JSON probe](wire-decisions.md), [schema inventory](schema/README.md), [generated API documentation workflow](tooling.md) and [seven synthetic request and response pairs](examples/stock.json) are available. The full SDK is still planned. Milestones are ordered by dependencies and evidence. Version names are targets.
+**[Research pre-release · preview.15](preview.md) · 2026-12-23.** The client and server passed all scored scenarios on the dedicated [HTTP profiles](conformance.md). The [schema review](schema/README.md#reference-differences) accounts for all 41 differences between the pinned references. The wire contract remains provisional. [API stability](stability.md), production use and publication are separate decisions.
 
-## First work queue
+## Next priorities
+
+| Order | Work | Acceptance check |
+| --- | --- | --- |
+| 1 | Investigate the two server input-retry warnings. | Reproduce each warning, check the expected response against the dated protocol and test missing, altered and replayed state. Retain single-use authorization and verify handler entry counts. |
+| 2 | Investigate the unscored `json-schema-2020-12` and `http-custom-header-server-validation` probes. | Separate missing fixture capabilities from wire defects. Add a minimal regression test for each supported behavior and document any exclusions. |
+| 3 | Evaluate the nine unscored Tasks scenarios against the [optional Tasks profile](compatibility.md#defer-a-tool). | Record applicability and results per scenario. Keep Tasks disabled by default and report them separately from the core scores. |
+
+Repeat the [shared and isolated server runs](conformance.md#what-the-server-runner-checks) and [client checks](conformance.md#run-the-client-scenarios) after fixes. Compare warnings, skips and unscored results as well as pass counts. The [stability review](stability.md#external-conformance-results) records the current baseline.
+
+## P0 · Toolchain and independent reproduction
 
 | ID | Change to deliver | Acceptance test |
 | --- | --- | --- |
@@ -12,7 +22,7 @@
 | P0.4 | Compare local JSON and framing candidates for compiler compatibility, ID fidelity, budgets, license, errors and build reproducibility. | Record a selection or a scoped replacement. No silent precision loss, unchecked schema keywords or unreviewed proof assumptions. |
 | P0.5 | Give a second contributor only the public checkout and the clean build guide. | Reproduce P0.2–3, record effort and limitations. Decide if the implementation is sustainable. |
 
-### Progress on 2026-12-22
+### Progress on 2026-12-23
 
 - P0.1 has a working local OrbStack toolchain. Independent native bootstrap measurements and Bazel target checks remain open.
 - P0.2 passed twice on the local prebuilt path. The six mutations of `permits_stock` failed at the intended return contract. They are included in the P0.3 total. Keep that check required for every change to the predicate.
@@ -20,7 +30,7 @@
 - P0.4 selected a [bounded internal framer and scoped JSON replacement](wire-decisions.md) after reviewing three fixed revisions. The reader and codec now run together on synthetic byte streams.
 - P0.5 needs a second contributor. Repeat the [public quickstart](setup.md), compare the evidence and record any setup failures.
 
-Review the [P1 behavior table](protocol.md#implemented-wire-checks) and [schema differences](schema/README.md#reference-differences) before freezing the wire contract. Next, build a dedicated HTTP conformance fixture for the frozen server requirements. Start with the missing capability, streaming elicitation and logging tools. Preserve the existing demo and test worker saturation separately. Add a client scenario runner and rerun the matrix before reopening stability. Keep remote hosting qualification separate from the local P6 checks. The [first public preview](preview.md) ships under [Apache-2.0](../LICENSE) with [third-party notices](../NOTICE.md). The native builder and independent reproduction gates remain open before declaring P0 complete.
+Recheck the [P1 behavior table](protocol.md#implemented-wire-checks) and [schema decisions](schema/README.md#reference-differences) whenever a reference changes. The [HTTP conformance runners](conformance.md) exercise 37 scored server scenarios and 32 scored client scenarios, including 25 with synthetic authorization. Preserve the refusal checks and review skipped probes on each pin change. Keep remote hosting qualification separate from the local P6 checks. The [first public preview](preview.md) ships under [Apache-2.0](../LICENSE) with [third-party notices](../NOTICE.md). The native builder and independent reproduction gates remain open before declaring P0 complete.
 
 Every new public export needs source documentation, a checked or explicitly pending scope and a runnable example. Extend [the generator inventory](../tools/api_docs.py) and coverage tests alongside new exports. Use the [tooling guide](tooling.md) for the packaging decisions.
 
@@ -30,9 +40,9 @@ Every new public export needs source documentation, a checked or explicitly pend
 
 - **P1.1 · Initial generation tested.** The [inventory](schema/README.md) covers 155 types, 21 method names and eight error codes. The P1 build originally emitted discovery and tool descriptors. The generated inventory now covers nine synchronous requests and `subscriptions/listen`. Generated payload types, codecs and contract signatures remain future work.
 - **P1.2 · Prototype tested.** The [bounded JSON codec and classifier](wire-decisions.md) passed 72 synthetic cases, including all seven fixture pairs. Invalid UTF-8 and line limits have separate tests. Broader malformed-input testing and memory measurements remain open.
-- **P1.3 · Prototype tested.** The [protocol probe](protocol.md#implemented-wire-checks) now passes 140 cases for metadata, revision selection, typed ID matching, results, error mapping, trace IDs and admission. It uses a synthetic caller, a fixed catalog and a supplied peer response. P2.2 adds server dispatch. P3.1 adds client-side correlation across pending requests.
+- **P1.3 · Prototype tested.** The [protocol probe](protocol.md#implemented-wire-checks) now passes 220 cases for metadata, revision selection, typed ID matching, results, error mapping, trace IDs and admission. It uses a synthetic caller, a fixed catalog and a supplied peer response. P2.2 adds server dispatch. P3.1 adds client-side correlation across pending requests.
 
-Clean regeneration matched and all seven pairs round-tripped. Negative cases include host denial, malformed metadata, escaped duplicate keys and SKU substitution. P1 exit still requires review and freezing of the wire diff.
+Clean regeneration matched and all seven pairs round-tripped. Negative cases include host denial, malformed metadata, escaped duplicate keys and SKU substitution. Preview.15 adds 80 alignment probes to the earlier 140 cases. All 41 structural differences have [reviewed field decisions](schema/README.md#reference-differences) and automated checks. Freezing the wire contract remains open, including compatibility review of the remaining conformance findings.
 
 ### P2 · Tools-only server preview, v0.1 — requires P1 and V1
 
@@ -61,11 +71,11 @@ Exit with all synchronous primitive pairs covered by positive and negative peer 
 
 ### P5 · Interactions — requires P4
 
-**Implemented and tested locally for in-memory and stdio drivers.** [Interactions](interactions.md) include opt-in forms and allowlisted HTTPS challenges, explicit decisions, state-only retries, expiring single-use state, filtered subscriptions, graceful close, explicit resubscription and bounded output. The [stress suite](../src/interaction_tests.rt) exercises swapped state, changed identity, expired grants, revocation and repeated teardown. The supervised test requires one handler entry after two input rounds. The host owns the UI, external identity verification and transport replacement. Independent interaction peers, V5 and remote qualification remain open.
+**Implemented and tested locally for in-memory and stdio drivers.** [Interactions](interactions.md) include opt-in forms and allowlisted HTTPS challenges, explicit decisions, state-only retries, expiring single-use state, filtered subscriptions, graceful close, explicit resubscription and bounded output. The [stress suite](../src/interaction_tests.rt) exercises swapped state, changed identity, expired grants, revocation and repeated teardown. The supervised test requires one handler entry after two input rounds. The host owns the UI, external identity verification and transport replacement. The [official SDK interaction fixture](peer.md#check-interactions-against-a-packaged-server) covers the Rattle server. The [client referee](conformance.md#run-the-client-scenarios) checks state handling on loopback. V5, independent reproduction and external hosting remain open.
 
 ### P6 · Remote research profile — requires P3, P4 and P5 for parity
 
-**Implemented and tested on loopback.** The [optional HTTP host](remote.md) connects both Rattle roles using POST, JSON, SSE, validated mirrors, Origin checks and disconnect cancellation. The protected example uses TLS, pinned discovery, a pre-registered client, PKCE and access token validation. The [local drills](../tools/remote/__main__.py) check saturation, worker-pool failover and stock restart. Two official peers exercise separate HTTP paths. The current evidence covers a single host. Independent conformance, external identity providers, distributed failover, sustained load and production hosting remain open.
+**Implemented and tested on loopback.** The [optional HTTP host](remote.md) connects both Rattle roles using POST, JSON, SSE, validated mirrors, Origin checks and disconnect cancellation. The protected example uses TLS, pinned discovery, a pre-registered client, PKCE and access token validation. The [local drills](../tools/remote/__main__.py) check saturation, worker-pool failover and stock restart. Two official peers exercise separate HTTP paths. The current evidence covers a single host. Independent reproduction, external identity providers, distributed failover, sustained load and production hosting remain open.
 
 ### P7 · Optional compatibility — requires relevant P5 and P6 features
 
@@ -73,11 +83,11 @@ Implemented and exercised locally. The [compatibility guide](compatibility.md) c
 
 ### P8 · Stable API decision — requires P6 and evidence for all advertised features
 
-**Reviewed on 2026-12-22. Stability deferred.** The [coverage matrix, migration and maintenance policy](stability.md) track 21 wire names and 102 public declarations. Clean verification matched across two local Docker engines. The bounded load and executable rollback drill passed. The external server requirements suite failed. Missing metadata now returns the correct HTTP error. Dedicated conformance fixtures, an independent builder and proof review, supported-host qualification and sustained load and upgrade drills remain open. Production and release decisions are separate.
+**Reviewed on 2026-12-23. Stability deferred.** The [coverage matrix, migration and maintenance policy](stability.md) track 21 wire names and 102 public declarations. Earlier builds matched across two local Docker engines on the same host. Preview.15 was checked on OrbStack. The bounded load and executable rollback drill passed. The original stock HTTP demo failed the external server requirements. The dedicated synthetic profile now has separate [results and limits](stability.md#external-conformance-results). The client runner passed all scored scenarios on the packaged loopback profile. Optional scenarios, an independent builder and proof review, supported-host qualification and sustained load and upgrade drills remain open. Production and release decisions are separate.
 
 ### P9 · Public research preview
 
-The [changelog](../CHANGELOG.md), [contributor guide](../CONTRIBUTING.md), [security policy](../SECURITY.md) and [code of conduct](../CODE_OF_CONDUCT.md) accompany the first public preview. The repository includes issue forms, pull request guidance and automated checks. The [conformance work](stability.md#external-conformance-results) remains the next implementation priority.
+The [changelog](../CHANGELOG.md), [contributor guide](../CONTRIBUTING.md), [security policy](../SECURITY.md) and [code of conduct](../CODE_OF_CONDUCT.md) accompany the first public preview. The repository includes issue forms, pull request guidance and automated checks. The [next priorities](#next-priorities) track remaining work after preview.15. Follow the [release controls](operations.md#ci-and-release-controls) before publishing another version.
 
 ## Definition of done for every change
 

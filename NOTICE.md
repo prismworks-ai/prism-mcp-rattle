@@ -6,7 +6,7 @@ Prism MCP Rattle is an independent PrismWorks research project. Original project
 
 ## Protocol reference
 
-The source archive includes the unchanged [Model Context Protocol TypeScript reference](https://github.com/modelcontextprotocol/modelcontextprotocol/tree/2bbace557bbf2cb5d03d6f9b48905415cd7607b0/schema/2026-07-28) for 2026-07-28 at revision `2bbace557bbf2cb5d03d6f9b48905415cd7607b0`. The generated inventory and Rattle wire descriptors derive from that file. The runtime includes the compiled descriptors. Both archives retain the [upstream licensing record](notices/MCP-LICENSE), including the licensing transition and MIT and Apache texts. Model Context Protocol copyright (c) 2024-2025 Model Context Protocol a Series of LF Projects, LLC. The generated outputs select and transform the pinned reference for this SDK.
+The source archive includes the unchanged [Model Context Protocol TypeScript and JSON Schema references](https://github.com/modelcontextprotocol/modelcontextprotocol/tree/2bbace557bbf2cb5d03d6f9b48905415cd7607b0/schema/2026-07-28) for 2026-07-28 at revision `2bbace557bbf2cb5d03d6f9b48905415cd7607b0`. The generated inventory and Rattle wire descriptors derive from the TypeScript input. The optional schema export adapts the JSON Schema input to preserve JSON numbers, nulls and open alternatives and enforce nonnegative counts. Both pinned inputs remain unchanged. The runtime includes the compiled descriptors. Both archives retain the [upstream licensing record](notices/MCP-LICENSE), including the licensing transition and MIT and Apache texts. Model Context Protocol copyright (c) 2024-2025 Model Context Protocol a Series of LF Projects, LLC. The generated outputs select and transform the pinned reference for this SDK.
 
 ## Rattle and the executable
 
@@ -22,4 +22,6 @@ The source archive includes vectors derived from the [JSON Schema Test Suite](ht
 
 The optional loopback HTTP host uses separately installed Python dependencies. The source archive includes `tools/remote/requirements.txt` with pinned versions and artifact hashes. The dependency inventory records its digest. Review these packages and their licenses before redistribution.
 
-The three npm lockfiles identify the generator, starter client and optional official TypeScript client and server dependencies. Their package sources are installed separately. See `evidence/dependencies.json` in each archive for the resolved versions, integrity metadata, reported package licenses and image pins. The optional static fixture check separately requests `jsonschema==4.25.1`. Review notices again before bundling additional dependencies or images.
+The schema project uses TypeScript 7.1.2 for type checking and an alias (`typescript-ast`) for the TypeScript 5.9.3 parser. The peer project also uses the 7.1.2 compiler. Neither compiler is bundled in the runtime.
+
+The four npm lockfiles identify the generator, starter client, optional official TypeScript client and server dependencies and the optional MCP conformance suite. Their package sources are installed separately. See `evidence/dependencies.json` in each archive for the resolved versions, integrity metadata, reported package licenses and image pins. The optional static fixture check separately requests `jsonschema==4.25.1`. Review notices again before bundling additional dependencies or images.

@@ -1,0 +1,175 @@
+//! Synthetic, opt-in HTTP referee fixtures. No network, file, model or account access.
+#![dialect(Rust)]
+
+use crate::catalog::{self, Candidate, Context, Record, Scalar, Tool};
+use crate::interactions::{Challenge, Step};
+use crate::primitives::*;
+use crate::server::{Driver, Server, View};
+
+const TOOLS: &[&str] = &[
+    "test_simple_text", "test_image_content", "test_audio_content", "test_embedded_resource",
+    "test_multiple_content_types", "test_error_handling", "test_tool_with_progress",
+    "test_missing_capability", "test_streaming_elicitation", "test_logging_tool",
+    "test_input_required_result_elicitation", "test_input_required_result_sampling",
+    "test_input_required_result_list_roots", "test_input_required_result_request_state",
+    "test_input_required_result_multiple_inputs", "test_input_required_result_multi_round",
+    "test_input_required_result_tampered_state", "test_input_required_result_capabilities",
+];
+const EMPTY: &str = r#"{"type":"object","properties":{},"additionalProperties":false}"#;
+const TEXT: &str = "test://static-text";
+const BINARY: &str = "test://static-binary";
+const EXAMPLE: &str = "test://example-resource";
+const PATTERN: &str = "test://template/{id}/data";
+// One transparent pixel and a short unsigned PCM silence sample.
+const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNgYAAAAAMAASsJTYQAAAAASUVORK5CYII=";
+const WAV: &str = "UklGRiYAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQIAAACAgA==";
+
+fn principal(ctx: &Context) -> bool {
+    ctx.tenant == 5 && ctx.subject == 42 && !ctx.cancelled()
+}
+
+fn grant(call: &Candidate<'_>) -> Option<u64> {
+    let key = call.key.checked_sub(1)? as usize;
+    (principal(call.context) && call.epoch == 1 && TOOLS.get(key) == Some(&call.name)
+        && call.policy == "fixture.run" && call.input.is_empty()).then_some(call.context.deadline)
+}
+
+fn success(ctx: &Context, _: &Record) -> Result<Record, ()> {
+    if ctx.cancelled() { return Err(()); }
+    Ok(vec![])
+}
+
+fn failure(_: &Context, _: &Record) -> Result<Record, ()> { Err(()) }
+
+fn mime(binary: bool) -> Record {
+    let ty = if binary { "image/png" } else { "text/plain" };
+    vec![("mimeType".to_string(), Scalar::Text(ty.to_string()))]
+}
+
+fn resource(uri: &str, name: &str) -> Resource {
+    Resource { uri: uri.to_string(), name: name.to_string(), attributes: mime(uri == BINARY) }
+}
+
+fn data(uri: &str) -> Contents {
+    let body = if uri == BINARY { Body::Blob(PNG.to_string()) }
+        else { Body::Text(format!("Synthetic resource {}", uri)) };
+    Contents { uri: uri.to_string(), body, attributes: mime(uri == BINARY) }
+}
+
+fn block(content: Content) -> Block { Block { content, attributes: vec![] } }
+
+fn image() -> Content { Content::Image("image/png".to_string(), PNG.to_string()) }
+
+fn render(name: &str, _: &Record) -> Result<Vec<Block>, ()> {
+    let message = Content::Text(format!("Completed {}", name));
+    let payload = match name {
+        "test_image_content" => image(),
+        "test_audio_content" => Content::Audio("audio/wav".to_string(), WAV.to_string()),
+        "test_embedded_resource" => Content::Embedded(data(EXAMPLE)),
+        "test_multiple_content_types" => return Ok(vec![block(message), block(image()), block(Content::Embedded(data(TEXT)))]),
+        _ => message,
+    };
+    Ok(vec![block(payload)])
+}
+
+fn prompt(name: &str, args: &[&str]) -> Prompt {
+    Prompt {
+        name: name.to_string(),
+        attributes: vec![("description".to_string(), Scalar::Text(format!("Synthetic prompt {}", name)))],
+        arguments: args.iter().map(|key| Argument {
+            name: key.to_string(), required: true, attributes: vec![],
+        }).collect(),
+    }
+}
+
+fn allow(ctx: &Context, op: &Operation, target: &str) -> Option<u64> {
+    if !principal(ctx) { return None; }
+    // Service resolves registrations and validates arguments before policy.
+    let allowed = match op {
+        Operation::Read(uri) if target == PATTERN => uri.strip_prefix("test://template/")
+            .and_then(|s| s.strip_suffix("/data"))
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())),
+        Operation::Get(_, args) if target == "test_prompt_with_embedded_resource" =>
+            args.iter().any(|(key, uri)| key == "resourceUri" && uri == EXAMPLE),
+        _ => true,
+    };
+    allowed.then_some(ctx.deadline)
+}
+
+fn handle(ctx: &Context, op: &Operation) -> Result<Answer, ()> {
+    if ctx.cancelled() { return Err(()); }
+    match op {
+        Operation::Read(uri) => Ok(Answer::Read(vec![data(uri)])),
+        Operation::Get(name, args) => {
+            let item = match name.as_str() {
+                "test_prompt_with_image" => image(),
+                "test_prompt_with_embedded_resource" => Content::Embedded(data(EXAMPLE)),
+                "test_prompt_with_arguments" => Content::Text(args.iter()
+                    .map(|(k, v)| format!("{} = {}", k, v)).collect::<Vec<_>>().join(", ")),
+                _ => Content::Text(format!("Synthetic prompt {}", name)),
+            };
+            Ok(Answer::Prompt(None, vec![Message { role: Role::User, content: block(item) }]))
+        }
+        Operation::Complete(_, _, prefix, _) => {
+            let values: Vec<String> = ["testValue1", "testValue2"].iter()
+                .filter(|s| s.starts_with(prefix.as_str())).map(|s| s.to_string()).collect();
+            Ok(Answer::Completion(values, None, Some(false)))
+        }
+        _ => Err(()),
+    }
+}
+
+fn form(field: &str, ty: &str) -> Challenge {
+    let schema = format!(r#"{{"type":"object","properties":{{"{}":{{"type":"{}"}}}},"required":["{}"]}}"#, field, ty, field);
+    Challenge::Form(format!("Provide a synthetic {}", field), schema)
+}
+
+fn gate(ctx: &Context, method: &str, original: &str) -> Step {
+    if !matches!(method, "tools/call" | "prompts/get") { return Step::Proceed; }
+    let Ok(params) = crate::json::decode(original) else { return Step::Deny; };
+    let Some(name) = params.text("name") else { return Step::Deny; };
+    let user = || ("user_name".to_string(), form("name", "string"));
+    let sample = || ("message".to_string(), Challenge::Sample("Give a brief greeting.".to_string(), 32));
+    let roots = || ("folders".to_string(), Challenge::Roots);
+    let questions = match (name, ctx.round) {
+        ("test_input_required_result_elicitation" | "test_streaming_elicitation" |
+            "test_input_required_result_multi_round", 0) => vec![user()],
+        ("test_input_required_result_multi_round", 1) => vec![("colour".to_string(), form("color", "string"))],
+        ("test_input_required_result_prompt", 0) => vec![("details".to_string(), form("context", "string"))],
+        ("test_input_required_result_sampling" | "test_input_required_result_capabilities" |
+            "test_missing_capability", 0) => vec![sample()],
+        ("test_input_required_result_list_roots", 0) => vec![roots()],
+        ("test_input_required_result_request_state" | "test_input_required_result_tampered_state", 0) =>
+            vec![("confirm".to_string(), form("ok", "boolean"))],
+        ("test_input_required_result_multiple_inputs", 0) => vec![user(), sample(), roots()],
+        _ => return Step::Proceed,
+    };
+    Step::Ask(questions)
+}
+
+pub(super) fn run() {
+    let tools = TOOLS.iter().enumerate().map(|(i, name)| Tool {
+        key: i as u64 + 1, name, policy: "fixture.run", input: EMPTY, output: EMPTY,
+        handler: if *name == "test_error_handling" { failure } else { success },
+    }).collect();
+    let catalog = catalog::freeze(1, tools, grant).unwrap();
+    let service = Service::new(
+        vec![resource(TEXT, "Text"), resource(BINARY, "Image"), resource(EXAMPLE, "Example")],
+        vec![resource(PATTERN, "Numbered data")],
+        vec![prompt("test_simple_prompt", &[]), prompt("test_prompt_with_arguments", &["arg1", "arg2"]),
+             prompt("test_prompt_with_embedded_resource", &["resourceUri"]), prompt("test_prompt_with_image", &[]),
+             prompt("test_input_required_result_prompt", &[])],
+        true, allow, handle,
+    ).unwrap();
+    let config = Server {
+        name: "prism-conformance", version: "1", timeout_ms: 30000, tenant: 5, subject: 42,
+        visible: |ctx, name| (principal(ctx) && TOOLS.contains(&name)).then_some(View {
+            description: "Synthetic MCP conformance fixture.", correction: "Expected an empty object.",
+        }),
+    };
+    let mut driver = Driver::with_service(Some(&catalog), config, &service).unwrap()
+        .with_content(render).unwrap().with_interactions(gate).unwrap()
+        .with_deprecated(true, true, true).unwrap();
+    driver.stdio_options(true, true);
+    if driver.serve_stdio().is_err() { std::process::exit(1); }
+}

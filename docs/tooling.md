@@ -4,6 +4,8 @@ The [stability review](stability.md) adds an offline declaration and wire matrix
 
 ## Contributor checks
 
+For protocol changes, follow the [schema review](schema/README.md#reference-differences). The schema test checks both pinned inputs and the 41 reviewed differences. A changed finding requires a new decision before regeneration. Use the [roadmap](implementation-plan.md#next-priorities) to identify the relevant conformance runs.
+
 Start with the [Docker setup guide for macOS, Linux and Windows](setup.md). It covers the compiler smoke test, [catalog tutorial](catalog.md), stock example, negative controls and generated API reference. For a change to the tooling itself, also run these tests from the project root. They use only the Python standard library.
 
 ```sh

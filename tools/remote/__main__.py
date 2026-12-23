@@ -15,7 +15,7 @@ from .client import HTTPFailure, Remote
 from .fixture import CLIENT, MIRROR, issuer, one, request
 from .server import serve
 from .wire import require
-from .workers import Pool, Replicas, Worker
+from .workers import Pool, Replicas, Worker, conformance_pool
 
 
 async def peer(base):
@@ -117,8 +117,9 @@ async def run(args):
     def make(mode, capacity=4):
         return Pool(lambda counts: Worker.example(binary, mode, counts), capacity)
 
-    if args.serve:
-        async with serve(make("--stdio-peer"), port=args.port) as base:
+    if args.serve or args.serve_conformance:
+        pool = conformance_pool(binary) if args.serve_conformance else make("--stdio-peer")
+        async with serve(pool, port=args.port) as base:
             print(base + "/mcp", flush=True)
             await asyncio.Event().wait()
         return
@@ -183,6 +184,7 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=0, help="loopback port for --serve, default ephemeral")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--serve", action="store_true", help="serve the unauthenticated synthetic peer locally")
+    group.add_argument("--serve-conformance", action="store_true", help="serve synthetic referee fixtures locally")
     group.add_argument("--peer", action="store_true", help="also check the official TypeScript peers")
     try:
         main(parser.parse_args())

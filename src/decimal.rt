@@ -51,6 +51,20 @@ impl Decimal {
         self.power >= 0
     }
 
+    // Protocol counts must fit exactly. Schema limits alone may saturate
+    // above the largest possible document in count() below.
+    pub(super) fn natural(raw: &str) -> Option<u64> {
+        let n = Self::parse(raw)?;
+        if n.negative || !n.integer() || n.power > 19 {
+            return None;
+        }
+        let mut value = n.digits.parse::<u64>().ok()?;
+        for _ in 0..n.power {
+            value = value.checked_mul(10)?;
+        }
+        Some(value)
+    }
+
     pub(super) fn count(&self) -> Option<usize> {
         if self.negative || !self.integer() {
             return None;

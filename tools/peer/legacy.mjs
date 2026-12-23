@@ -26,6 +26,7 @@ if (process.argv[2] === 'server') {
     assert.equal(process.argv[2], 'client');
     const transport = new StdioClientTransport({
         command: process.argv[3], args: ['-m', 'tools.compat', process.argv[4], '--legacy-stdio'], stderr: 'pipe',
+        env: process.env.DOCKER_HOST?.startsWith('unix:///') ? { DOCKER_HOST: process.env.DOCKER_HOST } : undefined,
     });
     const client = new Client(info, {
         versionNegotiation: { mode: 'legacy' }, supportedProtocolVersions: [revision],
