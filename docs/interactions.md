@@ -14,10 +14,24 @@ let mut driver = driver.with_interactions(gate).unwrap();
 
 1. The driver validates and authorizes `tools/call`, `resources/read` or `prompts/get`. It asks the gate before scheduling the handler. All other methods bypass this hook.
 2. Return `Step::Ask` with named `Challenge::Form(message, schema_json)` or `Challenge::Url(message, url)` entries. Each local name must be a unique identifier across the operation. Empty `Ask` requests an explicit state-only retry. No permit survives between rounds.
-3. On retry the driver consumes the opaque handle, checks the answers and runs admission again. `Context::round` counts redeemed states. `ctx.inputs` contains accepted answers paired with their local names. The gate can ask again, deny, or proceed. Decline and cancel stop before handler entry. A submitted false boolean is a valid form response. Check its meaning before proceeding.
+3. On retry the driver consumes the opaque handle, checks the answers and runs admission again. `Context::round` counts successfully completed rounds, including valid state-only retries. `ctx.inputs` contains accepted answers paired with their local names. The gate can ask again, deny, or proceed. Decline and cancel stop before handler entry. A submitted false boolean is a valid form response. Check its meaning before proceeding.
 4. Only `Step::Proceed` queues the newly authorized work. The ordinary worker still checks expiry, cancellation and outputs. A peer can fabricate any form answer. Independently enforce authorization and verify external completion against your own authenticated user and operation before proceeding.
 
 See the [server gate and client examples](../src/interaction_tests.rt) and [single-use state implementation](../src/rounds.rt). A disabled gate rejects retry data. A required mode missing from client capabilities yields `-32021`. Unknown, changed, expired or reused state and rejected decisions return `-32602` without reflecting answers.
+
+## Retry with a fresh request ID
+
+Keep the original method, parameters, client identity and capabilities. Echo the latest `requestState` exactly. Use only the keys from the latest `inputRequests`. Treat a replacement challenge as a new decision. Never copy a previous approval into it.
+
+| Input to an enabled gate | Server behavior |
+| --- | --- |
+| Valid handle and every requested answer | Validate each requested answer. Ignore unrelated keys. Recheck admission and consult the gate with the complete batch. |
+| Valid handle with a missing key or no answers to a question | Consume the old handle and discard the incomplete batch. Retain prior completed rounds. The gate can issue another nonempty challenge with a fresh handle or reject. No handler entry. |
+| Invalid answer, decline or cancel for a requested key | Reject the attempt even when another answer is missing. The consumed handle cannot be reused. |
+| Answers without a handle | Discard all answers. A fresh request may receive a new challenge after admission. The answers cannot complete a call. |
+| State-only challenge | Echo the handle with no answers. Extra answers to this kind of challenge are rejected. |
+
+A retry consumes the same attempt, byte and time budgets even if nothing was accepted. An omitted handle cannot identify a previous operation. Its original challenge remains valid only until consumed, revoked or expired. See [the HTTP controls](conformance.md#input-retry-controls).
 
 ## Collect an explicit decision
 

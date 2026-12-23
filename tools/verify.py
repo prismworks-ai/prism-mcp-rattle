@@ -188,10 +188,27 @@ def report_fields(files):
             "controls_rejected": {name: item[0] for name, item in CONTROLS.items()}}
 
 
+def check_example_output(output):
+    # Docker can deliver stdout and stderr in either order. The script emits
+    # both captures on one stream after the process has finished.
+    _, start, example = output.partition("EXAMPLE\n")
+    stdout, separator, stderr = example.partition("MARKERS\n")
+    if (not start or not separator or stderr != "stock-handler-entry\n"
+            or stdout != ("extensions: ok\ninteractions: ok\npagination: ok\nprimitives: ok\n"
+                          "client: ok\ncatalog: ok\nserver: ok\nwire: ok\nframing: ok\nstock: ok\n")):
+        raise RuntimeError(output)
+
+
 def example(files):
     print("Checking V1, the catalog, wire probes and stdio server and client...", flush=True)
     script = COMPILE + """
-timeout -k 2s 15s /tmp/example
+status=0
+timeout -k 2s 15s /tmp/example > /tmp/example.out 2> /tmp/example.err || status=$?
+echo EXAMPLE
+cat /tmp/example.out
+echo MARKERS
+cat /tmp/example.err
+if [ "$status" -ne 0 ]; then exit "$status"; fi
 echo DRAFT
 timeout -k 2s 30s /tmp/example --draft < /tmp/work/draft.txt
 echo PROBE
@@ -204,8 +221,9 @@ timeout -k 2s 30s /tmp/example --protocol < /tmp/work/protocol.txt
     if result.returncode or not marker:
         raise RuntimeError(f"Example or probe failed (exit {result.returncode})\n{output[:2500]}{observations[-1000:]}")
     digest = re.search(r"^([0-9a-f]{64})  /tmp/example$", output, re.M)
-    if not digest or not output.endswith("extensions: ok\ninteractions: ok\npagination: ok\nprimitives: ok\nclient: ok\ncatalog: ok\nstock-handler-entry\nserver: ok\nwire: ok\nframing: ok\nstock: ok\n"):
+    if not digest:
         raise RuntimeError(output)
+    check_example_output(output)
     print(output, end="", flush=True)
     answers, marker, observations = observations.partition("PROBE\n")
     if not marker:

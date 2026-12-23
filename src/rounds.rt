@@ -32,6 +32,9 @@ pub(super) struct Round {
     caps: String,
     client: Option<String>,
     ids: Vec<String>,
+    // Every attempt consumes budget. Only complete batches advance the gate.
+    completed: usize,
+    must_ask: bool,
     bytes: usize,
     until: u64,
 }
@@ -93,7 +96,7 @@ impl Rounds {
         let mut round = if let Some(token) = token {
             let at = self.waiting.iter().position(|w| w.token == token).ok_or(())?;
             let saved = self.waiting.remove(at);
-            let r = saved.round;
+            let mut r = saved.round;
             if r.method != method
                 || r.original != original
                 || r.caps != caps
@@ -104,29 +107,45 @@ impl Rounds {
             }
             let entries = match answers {
                 Some(Value::Object(entries)) => entries.as_slice(),
-                None if saved.questions.is_empty() => &[],
+                None => &[],
                 _ => return Err(()),
             };
-            if entries.len() != saved.questions.len() {
+            if saved.questions.is_empty() && !entries.is_empty() {
                 return Err(());
             }
-            ctx.round = r.ids.len();
-            ctx.inputs = saved.inputs;
+            // Validate every recognized answer, even after a missing key. Never
+            // turn a decline into another prompt or forward unknown fields.
+            let mut batch = Vec::new();
+            let count = saved.questions.len();
             for (wire, local, q) in saved.questions {
-                let (_, data) = entries.iter().find(|(k, _)| k == &wire).ok_or(())?;
-                let answer = q.answer(data).ok_or(())?;
-                if matches!(answer, Decision::Decline | Decision::Cancel) {
-                    return Err(());
+                if let Some((_, data)) = entries.iter().find(|(k, _)| k == &wire) {
+                    let answer = q.answer(data).ok_or(())?;
+                    if matches!(answer, Decision::Decline | Decision::Cancel) {
+                        return Err(());
+                    }
+                    batch.push((local, answer));
                 }
-                ctx.inputs.push((local, answer));
             }
+            ctx.inputs = saved.inputs;
+            r.must_ask = batch.len() != count;
+            if !r.must_ask {
+                ctx.inputs.extend(batch);
+                r.completed += 1;
+            }
+            ctx.round = r.completed;
             ctx.deadline = ctx.deadline.min(r.until);
             r
         } else {
-            if answers.is_some() {
-                return Err(());
+            // Without a handle there is nothing to redeem. Discard all
+            // unsolicited answers. At most issue a fresh, authorized challenge.
+            if let Some(Value::Object(entries)) = answers {
+                if entries.iter().any(|(_, v)| !matches!(v, Value::Object(_))) {
+                    return Err(());
+                }
             }
             Round {
+                completed: 0,
+                must_ask: answers.is_some(),
                 method: method.to_string(),
                 original,
                 caps,
@@ -155,9 +174,9 @@ impl Rounds {
         let (ctx, until) = grant;
         let denied = || replies::fault(id, -32602, "Interaction declined or unavailable.");
         let questions = match (self.gate?)(ctx, &round.method, &round.original) {
-            Step::Proceed => return None,
-            Step::Deny => return Some(denied()),
-            Step::Ask(q) => q,
+            Step::Proceed if !round.must_ask => return None,
+            Step::Ask(q) if !round.must_ask || !q.is_empty() => q,
+            _ => return Some(denied()),
         };
         if round.ids.len() > ROUNDS || questions.len() > 8 {
             return Some(denied());

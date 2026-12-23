@@ -1,6 +1,6 @@
 # MCP conformance on loopback
 
-Use these checks to evaluate the **2026-07-28 HTTP client and server** on synthetic inputs. Use the [preview.15 source archive](preview.md) and its matching Linux amd64 runtime. The earlier preview.12 runtime predates this profile. See the [stability review](stability.md#external-conformance-results) for the comparison and remaining gaps.
+Use these checks to evaluate the **2026-07-28 HTTP client and server** on synthetic inputs. Use the [preview.16 source archive](preview.md) and its matching Linux amd64 runtime. The earlier preview.12 runtime predates this profile. See the [stability review](stability.md#external-conformance-results) for the comparison and remaining gaps.
 
 ## Run the suite
 
@@ -11,7 +11,7 @@ python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install --require-hashes -r tools/remote/requirements.txt
 npm --prefix tools/referee ci --ignore-scripts --no-audit --no-fund
-runtime="../prism-mcp-rattle-0.1.0-preview.15-linux-amd64"
+runtime="../prism-mcp-rattle-0.1.0-preview.16-linux-amd64"
 python -I "$runtime/launch.py" --check
 python -m unittest tools.remote.test_remote tools.test_conformance tools.referee.test_client
 python -m tools.conformance "$runtime"
@@ -63,6 +63,12 @@ Use only the pinned synthetic referee. The client adapter accepts literal loopba
 2. One fresh listener runs `server --requirements 2026-07-28` with all 37 scored scenarios and 13 unscored extension or pending scenarios. It stays open across scenarios. This is the primary measurement.
 3. Each scored scenario runs again with `--spec-version 2026-07-28 --scenario NAME` and a fresh listener and pool. This diagnostic separates cross-request pressure from persistent failures.
 4. Inspect `build/server-conformance.json`. The report retains check IDs and statuses, process exit codes, pool counters, source and executable digests and referee pins. Raw payloads and continuation tokens stay out of the report. Raw referee output is temporary. Missing, duplicate or unrecognized reports stop the run. A failed command, scored failure, absence of any successful check in a scored scenario or a busy response fails the local check. Warnings, skips and unscored failures remain visible. Inspect them before drawing conclusions.
+
+## Input retry controls
+
+The pinned referee sends `input-required-result-missing-input-response` and `input-required-result-ignore-extra-params` as initial calls. Both include answers without a prior challenge or `requestState`. Preview.15 rejected both. Preview.16 discards the unsolicited answers and asks for fresh input. This satisfies the missing-input check. The extra-keys check expects immediate completion, so it still warns. Accepting a guessed `user_name` as consent would bypass the gate.
+
+The [dated multi-round rules](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr) distinguish extra input from a missing response and require clients to echo issued state. To test a real retry, the runner starts three separate pools and counts fixed stderr handler markers after shutdown. The negative controls require **zero entries** for unsolicited answers, a changed handle, malformed input, a different tool, replay, refusal with missing siblings and exhausted retries. The valid sequence requires **one entry** after a wrong key triggers a fresh handle and a complete response includes an extra key. Replaying either handle fails. A third pool checks a partial three-answer batch, recovery in the second round and two concurrent attempts to redeem the same handle. It requires exactly two entries overall, one for the completed batch and one for the winner of the race. See `retry_control` in the report. The runner stores neither handles nor answer content.
 
 ## What the fixture exercises
 
