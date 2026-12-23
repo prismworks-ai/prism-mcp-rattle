@@ -146,6 +146,19 @@ class ToolChecks(unittest.TestCase):
             value, = re.findall(rf'^pub\(super\) const {key.upper()}: &str = r#"(.*)"#;$', demo, re.M)
             self.assertEqual(json.loads(value), tool[key + "Schema"])
 
+    def test_example_requires_exact_stdout_and_one_stderr_marker(self):
+        stages = "extensions interactions pagination primitives client catalog server wire framing stock"
+        lines = "".join(f"{name}: ok\n" for name in stages.split())
+        marker = "stock-handler-entry\n"
+        good = "build\nEXAMPLE\n" + lines + "MARKERS\n" + marker
+        verify.check_example_output(good)
+        for bad in (good.removesuffix(marker), good + marker, good + "unexpected\n",
+                    good.replace("MARKERS\n", ""), good.replace("catalog: ok\n", ""),
+                    good.replace("server: ok\n", marker + "server: ok\n"),
+                    good.replace("catalog: ok\nserver: ok\n", "server: ok\ncatalog: ok\n")):
+            with self.assertRaises(RuntimeError):
+                verify.check_example_output(bad)
+
     def test_permit_check_requires_the_expected_move_error(self):
         demo = self.files["src/catalog_demo.rt"].decode()
         line = demo[:demo.index("let output = permit.invoke")].count("\n") + 1
