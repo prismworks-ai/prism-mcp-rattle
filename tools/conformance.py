@@ -150,6 +150,7 @@ async def retry_controls(binary):
     async def deny(remote, message):
         wire.require((await one(remote, message))["error"]["code"] == -32602)
 
+    multi = "test_input_required_result_multiple_inputs"
     rejected = conformance_pool(binary)
     async with serve(rejected) as base:
         remote = Remote(base)
@@ -165,7 +166,6 @@ async def retry_controls(binary):
         await deny(remote, call(8, requestState=other, inputResponses=accepted))
 
         # A missing answer cannot mask an explicit refusal in the same batch.
-        multi = "test_input_required_result_multiple_inputs"
         state = challenge(await one(remote, call(9, multi)), ("user_name", "message", "folders"))
         await deny(remote, call(10, multi, requestState=state, inputResponses={"user_name": {"action": "decline"}}))
 
@@ -189,7 +189,40 @@ async def retry_controls(binary):
         wire.require(complete["result"]["resultType"] == "complete" and not complete["result"].get("isError"))
         await deny(remote, call(5, requestState=second, inputResponses=accepted))
     wire.require(not redeemed.live and not redeemed.counts["busy"] and redeemed.counts["entered"] == 1)
-    return {"rejected_entries": rejected.counts["entered"], "redeemed_entries": redeemed.counts["entered"]}
+
+    batches = conformance_pool(binary)
+    async with serve(batches) as base:
+        remote = Remote(base)
+        keys = ("user_name", "message", "folders")
+        first = challenge(await one(remote, call(1, multi)), keys)
+        partial = call(2, multi, requestState=first, inputResponses={"user_name": answer})
+        second = challenge(await one(remote, partial), keys)
+        wire.require(first != second)
+        full = {"user_name": answer, "folders": {"roots": []},
+                "message": {"role": "assistant", "model": "synthetic", "content": {"type": "text", "text": "Hi"}}}
+        reply = await one(remote, call(3, multi, requestState=second, inputResponses=full))
+        wire.require(reply["result"]["resultType"] == "complete" and not reply["result"].get("isError"))
+
+        # Missing input in round two must not restart round one or skip to completion.
+        tool = "test_input_required_result_multi_round"
+        first = challenge(await one(remote, call(4, tool)))
+        answered = call(5, tool, requestState=first, inputResponses={"user_name": answer})
+        second = challenge(await one(remote, answered), ("colour",))
+        missing = call(6, tool, requestState=second, inputResponses=wrong)
+        third = challenge(await one(remote, missing), ("colour",))
+        wire.require(len({first, second, third}) == 3)
+        colour = {"colour": {"action": "accept", "content": {"color": "red"}}}
+        await deny(remote, call(7, tool, requestState=second, inputResponses=colour))
+
+        # Either request can win. The loser must see a stale handle.
+        replies = await asyncio.gather(*(one(Remote(base), call(i, tool, requestState=third, inputResponses=colour))
+                                         for i in (8, 9)))
+        wire.require(sum(r.get("result", {}).get("resultType") == "complete"
+                         and not r["result"].get("isError") for r in replies) == 1)
+        wire.require(sum(r.get("error", {}).get("code") == -32602 for r in replies) == 1)
+    wire.require(not batches.live and not batches.counts["busy"] and batches.counts["entered"] == 2)
+    return {"rejected_entries": rejected.counts["entered"], "redeemed_entries": redeemed.counts["entered"],
+            "batch_and_race_entries": batches.counts["entered"]}
 
 
 def healthy(result, scored):
