@@ -21,7 +21,7 @@ Match this table against the [schema unions](schema/schema.ts) on every upgrade.
 
 ## Implemented wire checks
 
-Run `python3 tools/verify.py --example` from the repository root. The [140 protocol cases](../tools/protocol_cases.py) exercise the [request path](../src/protocol.rt) and [response path](../src/response.rt) for `server/discover`, `tools/call` all four list operations and `subscriptions/listen`. Each client case supplies one original request and one candidate response. No pending-request store, automatic retry or fallback is involved.
+Run `python3 tools/verify.py --example` from the repository root. The [220 protocol cases](../tools/protocol_cases.py) exercise the [request path](../src/protocol.rt) and [response path](../src/response.rt) for `server/discover`, `tools/call` all four list operations and `subscriptions/listen`. Each client case supplies one original request and one candidate response. No pending-request store, automatic retry or fallback is involved.
 
 | Boundary | Preview behavior | Example checks |
 | --- | --- | --- |
@@ -32,6 +32,8 @@ Run `python3 tools/verify.py --example` from the repository root. The [140 proto
 | [Responses](https://modelcontextprotocol.io/specification/2026-07-28/basic) | Match the typed ID first. Require a known `resultType` and check top-level payload shape against the original method. Distinguish a completed tool error from a JSON-RPC error. | Mismatched ID, missing or unknown result type, invalid cache fields and malformed tool content |
 | [Input requests](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr) | Recognize `input_required` for `tools/call`, `resources/read` and `prompts/get`. Opted-in clients expose `Reply::Input` and wait for an explicit decision. Require opaque state or a nonempty input map. Check each elicitation against the originating capabilities. | State-only results, undeclared modes, malformed entries and deprecated input methods |
 | Failure mapping | The request path constructs parse, invalid request, unknown method, invalid parameter and unsupported version errors. The response path recognizes all eight pinned codes, validates the two required data objects and preserves other peer errors separately. | Missing error ID cannot settle a request. A notification or peer response gets no reply. |
+
+The [schema review](schema/README.md#reference-differences) maps every known discrepancy to a field rule and test. Whole-valued count fields accept integral decimal and exponent spellings. Correlation tokens retain the stricter spelling policy below.
 
 **Local choices.** [MCP](https://modelcontextprotocol.io/specification/2026-07-28/basic) requires integer or string request IDs. The preview restricts numeric IDs and progress tokens to integer spelling. It rejects decimal and exponent notation even for mathematically integral values. The general JSON codec still preserves those numbers elsewhere. No conversion to floating point occurs. An invalid ID is omitted from the error reply. If an encoded reply exceeds 1 MiB the probe reports `reply_limit` locally.
 

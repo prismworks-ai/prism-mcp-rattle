@@ -1,6 +1,6 @@
 # Reference inputs and upgrade procedure
 
-The original [schema.ts](schema.ts) is the upstream type reference. Keep its bytes intact. It is neither the TypeScript SDK implementation nor a complete behavioral specification.
+The source package includes the unmodified upstream [TypeScript](schema.ts) and [JSON Schema](schema.json). Both are pinned in [pin.json](pin.json). The [dated protocol](https://modelcontextprotocol.io/specification/2026-07-28/basic) identifies the TypeScript declarations as the source of truth for message shapes. Apply the normative text for behavior and constraints that the types alone cannot express.
 
 | Input | Pin |
 | --- | --- |
@@ -8,7 +8,7 @@ The original [schema.ts](schema.ts) is the upstream type reference. Keep its byt
 | Upstream source | [modelcontextprotocol/modelcontextprotocol at 2bbace5](https://github.com/modelcontextprotocol/modelcontextprotocol/tree/2bbace557bbf2cb5d03d6f9b48905415cd7607b0/schema/2026-07-28) |
 | [TypeScript](https://raw.githubusercontent.com/modelcontextprotocol/modelcontextprotocol/2bbace557bbf2cb5d03d6f9b48905415cd7607b0/schema/2026-07-28/schema.ts) SHA-256 | `862681b71ee6323250ee47741796e6c7503c1649bfdaa303748fb39323028464` |
 | [JSON Schema](https://raw.githubusercontent.com/modelcontextprotocol/modelcontextprotocol/2bbace557bbf2cb5d03d6f9b48905415cd7607b0/schema/2026-07-28/schema.json) SHA-256 | `2e3a8972df2154523045cd33e388f8856b3505cbcd7d38d048f3cd3cf6c5d937` |
-| Review | Local TypeScript compared byte for byte on 2026-12-21. JSON Schema is a separate validation input, fetched by digest for the example check. |
+| Review | Both inputs checked by digest. All 41 structural differences reviewed on 2026-12-23. |
 | Redistribution | Review the [upstream licensing record](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/2bbace557bbf2cb5d03d6f9b48905415cd7607b0/LICENSE) and the [retained license copy](../../notices/MCP-LICENSE) before public distribution. Track provenance of derived outputs separately. |
 
 ## Regenerate or check the inventory
@@ -31,27 +31,44 @@ python3 tools/verify.py --example
 - [`inventory.json`](inventory.json) records 155 types, 10 constants, 8 error codes and 21 unique method names. There are 10 client requests, 8 notification names and 3 embedded requests. Cancellation appears once with two senders. Keys are scoped to the revision. Source positions use one-based line and column. The inventory retains bases and references so a change to a shared declaration appears once.
 - [`wire.rt`](../../src/wire.rt) provides internal descriptors for ten methods covering discovery, tools, [resources, prompts and completion](../primitives.md) and [subscriptions](../interactions.md). They list required and optional parameter names after inheritance and identify possible result types. No generated code grants permission or selects a handler.
 - [`parse.mjs`](../../tools/schema/parse.mjs) supports the declaration subset in this pin. It records intersections and unions as separate branches and follows aliases and interface bases for field lookup. Unsupported syntax stops generation with the source location. This is a restricted reader with explicit checks, not a general TypeScript type checker.
-- The Docker verifier checks the source digest and descriptor provenance marker. The npm check regenerates both outputs in memory and compares every byte. Run it after editing the generator or generated files.
+- The Docker verifier checks both input digests and the descriptor provenance marker. The npm check regenerates both outputs in memory and compares every byte. Run it after editing the generator or generated files.
 
 ## Reference differences
 
-Use the pinned JSON Schema as a second input. The following commands download the file under the ignored `build/` directory. The comparison and fixture checker verify the digests in [`pin.json`](pin.json).
+After the npm install above, run these commands from the source root. The first prints all 41 locations and their decisions. The second emits a standalone JSON Schema document containing `$defs`. Neither command needs network access.
 
 ```sh
+node tools/schema/compare.mjs
 mkdir -p build
-curl -fsSL https://raw.githubusercontent.com/modelcontextprotocol/modelcontextprotocol/2bbace557bbf2cb5d03d6f9b48905415cd7607b0/schema/2026-07-28/schema.json -o build/schema.json
-node tools/schema/compare.mjs build/schema.json
+node tools/schema/compare.mjs --emit > build/aligned.schema.json
 ```
 
-The [structural comparison](../../tools/schema/compare.mjs) checks definition names, object fields, required sets, literal values, references and union shapes used here. A digest failure or unexpected mismatch stops the command. The current report flags 41 locations, counting inherited fields. These are review items, not 41 independent specification defects.
+Use a specific definition as the validation entry point. For example, load the emitted document, then construct a schema with its `$defs` and `"$ref": "#/$defs/CallToolRequest"`. Validating against the document root alone imposes no message shape. The export is a PrismWorks derivative. Keep the upstream files and their digests intact.
 
-| Locations | Finding | Implication |
-| --- | --- | --- |
-| 22 | TypeScript `number` becomes JSON Schema `integer`, including `RequestId` and `ProgressToken` | The preview accepts strings and integer tokens. It keeps integer spelling for replies and compares `-0` as equal to `0`. See [ID policy](../protocol.md#implemented-wire-checks). |
-| 18 | Named alternatives plus `string` become a plain string, including `ResultType` | The preview rejects unknown result tags. Future extensions require explicit negotiation. |
-| 1 | The `JSONValue` type includes `null` but the corresponding JSON Schema alternatives omit it | Keep null distinct from omission. Review the applicable field rule before validation. |
+The [comparator](../../tools/schema/compare.mjs) walks definition names, fields, required sets, literals, references and union shapes. The [review](../../tools/schema/alignment.mjs) matches each finding by both path and difference, including inherited fields. A new, duplicate, missing or changed finding stops the check and generation. Changes to the reviewed lower bounds also require a new decision. Re-pinning cannot silently accept a changed set of named result tags or stop reasons. The schema test runs in CI. The totals below count inherited uses, including two separate findings on `JSONValue`.
 
-This check does not establish semantic equivalence or validate every JSON Schema keyword. Keep behavioral decisions in the [protocol guide](../protocol.md) and cover them with independent cases. The generation contract below describes the longer-term target. Typed payload generation, codec generation and automated CI gates are still pending.
+| Locations | Field | Wire decision | Regression coverage |
+| ---: | --- | --- | --- |
+| 2 | `RequestId`, `ProgressToken` | The protocol requires strings or integers. Keep strings distinct from numbers. The local profile requires integer spelling, preserves the token and matches numeric `-0` to `0`. | [ID, token and correlation probes](../../tools/protocol_cases.py) |
+| 1 | `Error.code` | Integer spelling. The typed client requires a signed 64-bit value. Preserve unknown application codes. Never classify a fraction as an error code. | [Error probes](../../tools/protocol_cases.py) |
+| 7 | `CacheableResult.ttlMs` and six concrete results | Whole nonnegative milliseconds through `u64::MAX`. Reject missing, fractional or overflowing TTLs. Cap local retention at one day. Zero is immediately stale. | [All six reply shapes](../../tools/protocol_cases.py), [cache expiry](../../src/paging_tests.rt) |
+| 3 | `Resource.size`, `ResourceLink.size`, `CompleteResult.completion.total` | Nonnegative counts through 2⁵³−1 in the SDK. Check consistency with completion count and `hasMore`. | [Size and total probes](../../tools/protocol_cases.py) |
+| 1 | `CreateMessageRequestParams.maxTokens` | Whole token budget. The optional local sampling profile accepts 1–1,024. | [Sampling bounds](../../src/extension_tests.rt) |
+| 6 | `StringSchema` length limits and both multi-select schemas’ item limits | Nonnegative integer constraints. Count Unicode characters for strings and elements for selections. Reject invalid constraints before accepting answers. | [Form boundaries](../../src/interaction_tests.rt) |
+| 1 | `ElicitResult.content[]` | Allow fractional numbers for `number` fields. Validate against the original form, including `integer` fields. Null is not a form value. | [Typed submissions](../../src/interaction_tests.rt) |
+| 2 | `JSONValue` number and null branches | Preserve fractional numbers and explicit nulls recursively. Required objects still require objects. | [Extension data](../../tools/protocol_cases.py), [independent checks](../examples/check.py) |
+| 17 | `ResultType` and 16 result fields | The structural type stays open. Modern replies must carry a recognized tag. Dispatch `complete` or a permitted `input_required`. Reject unknown tags and keep earlier-revision fallback separate. | [Result and method probes](../../tools/protocol_cases.py) |
+| 1 | `CreateMessageResult.stopReason` | Accept known and provider-specific strings subject to the local length limit. A reason never authorizes a follow-up action. | [Sampling metadata](../../src/extension_tests.rt) |
+
+The derived schema restores `number` in both affected unions and `null` in `JSONValue`. It adds nonnegative minima for sizes, totals and form limits and preserves the named alternatives as examples on open strings. The [exact decimal decoder](../../src/decimal.rt) accepts `2.0` and `2e0` as counts while rejecting `2.1`. No binary floating-point conversion or expansion of large powers is required. See the [request ID policy](../protocol.md#implemented-wire-checks), [progress rules](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/progress) and [form rules](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation).
+
+To compare both shapes independently, run the following with Node dependencies installed. This checks twelve focused cases with a Draft 2020-12 validator and the seven stock exchanges against the upstream definitions.
+
+```sh
+uv run --no-project --with jsonschema==4.25.1 python docs/examples/check.py --aligned
+```
+
+Structural validation cannot establish request correlation, method-specific behavior, SDK budgets, form history, authorization or general schema equivalence. The [wire tests](../verification.md) exercise those boundaries separately. The generation contract below describes the longer-term target. Typed payload and codec generation remain open.
 
 ## Generation contract
 

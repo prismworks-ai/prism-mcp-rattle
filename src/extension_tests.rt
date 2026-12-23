@@ -106,7 +106,30 @@ fn review(ctx: &Context, _: &str, _: &str) -> Step {
     }
 }
 
+fn metadata() {
+    let roots = |s: &str| crate::deprecated::roots(&crate::json::decode(s).unwrap());
+    assert_eq!(roots(r#"{"roots":[{"uri":"file:///x","name":"Folder"}]}"#),
+        Some(Decision::Roots(vec!["file:///x".to_string()])));
+    assert!(roots(r#"{"roots":[{"uri":"file:///x","name":3}]}"#).is_none());
+    assert!(roots(r#"{"roots":[{"uri":"https://example.invalid","name":"Folder"}]}"#).is_none());
+    let sample = |reason: &str| {
+        let raw = format!(r#"{{"role":"assistant","model":"small","content":{{"type":"text","text":"ok"}},"stopReason":{}}}"#, reason);
+        crate::deprecated::answer(&crate::json::decode(&raw).unwrap())
+    };
+    assert_eq!(sample(r#""endTurn""#), Some(Decision::Sample("small".to_string(), "ok".to_string())));
+    assert!(sample(r#""provider-specific""#).is_some());
+    assert!(sample("false").is_none());
+    let request = crate::deprecated::sample("test", 1024).unwrap();
+    for max in ["1", "1.024e3", "1024.0", "0", "1.5", "1025", "4294967297", "null"] {
+        let raw = request.replace("1024", max);
+        assert_eq!(crate::deprecated::parse(&crate::json::decode(&raw).unwrap()).is_some(),
+            matches!(max, "1" | "1.024e3" | "1024.0"));
+    }
+    assert!(sample(&format!("\"{}\"", "x".repeat(4097))).is_none());
+}
+
 fn compatibility() {
+    metadata();
     let catalog = catalog::freeze(1, vec![lookup()], |c| grant_until(c, c.context.deadline)).unwrap();
     let driver = Driver::new(&catalog, settings()).unwrap().with_interactions(review).unwrap();
     let mut driver = driver.with_deprecated(true, true, true).unwrap();

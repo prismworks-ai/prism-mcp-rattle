@@ -114,6 +114,7 @@ pub struct Driver<'a> {
     rounds: Rounds,
     extensions: Option<crate::extensions::Registry>,
     logging: bool,
+    milestones: bool,
     queue: Vec<Job<'a>>,
     running: Option<Slot>,
     closed: bool,
@@ -520,6 +521,7 @@ impl<'a> Driver<'a> {
             rounds: Rounds::new(),
             extensions: None,
             logging: false,
+            milestones: false,
             pages: crate::paging::Pages::new(64, 60000, 0),
             queue: Vec::new(),
             running: None,
@@ -529,6 +531,21 @@ impl<'a> Driver<'a> {
 
     pub(super) fn clock(&self) -> Instant {
         self.start
+    }
+
+    // Only the synthetic executable opts into public question names and stdio milestones.
+    pub(super) fn stdio_options(&mut self, public_keys: bool, milestones: bool) {
+        self.rounds.public_keys = public_keys;
+        self.milestones = milestones;
+    }
+
+    pub(super) fn milestone(&self, step: u8) -> Option<String> {
+        let slot = self.running.as_ref()?;
+        if !self.milestones || !slot.live() || slot.freshness.is_some() || self.now() >= slot.deadline {
+            return None;
+        }
+        let token = slot.token.as_ref()?;
+        Some(format!(r#"{{"jsonrpc":"2.0","method":"notifications/progress","params":{{"progressToken":{},"progress":{},"total":3}}}}"#, token, step))
     }
 
     fn now(&self) -> u64 {
@@ -722,6 +739,10 @@ impl<'a> Driver<'a> {
                 context.stop = Some((stop.clone(), self.start));
                 let mut permit = match service.prepare(context, op, self.now()) {
                     Ok(permit) => permit,
+                    Err(Error::Unavailable) if matches!(request.method, Method::ReadResource) => {
+                        let uri = request.params.text("uri").ok_or(())?;
+                        return checked(replies::unavailable_resource(&id, uri));
+                    }
                     Err(_) => return checked(replies::fault(&id, -32602, "Invalid parameters.")),
                 };
                 if let Some(reply) = self.rounds.ask(round, permit.grant(), &id, request.meta.capabilities) {

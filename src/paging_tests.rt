@@ -251,7 +251,14 @@ fn limits() {
     assert!(pages.hints(3, page.until, None).contains(r#""ttlMs":9,"#));
     assert!(pages.window("tools/list", keys, Some(&token), 12, 50).is_err());
     let mut cache = Cache::new();
-    let data = json::decode(r#"{"ttlMs":10}"#).unwrap();
+    let data = json::decode(r#"{"ttlMs":1.0e1}"#).unwrap();
+    let ttl = |s: &str| crate::response::ttl(&json::decode(s).unwrap());
+    assert_eq!(ttl(r#"{"ttlMs":-0}"#), Some(0));
+    assert_eq!(ttl(r#"{"ttlMs":18446744073709551615}"#), Some(u64::MAX));
+    for raw in [r#"{"ttlMs":18446744073709551616}"#, r#"{"ttlMs":1844674407370955162e1}"#,
+                r#"{"ttlMs":1e999999}"#, r#"{"ttlMs":-1}"#, r#"{"ttlMs":0.00001}"#] {
+        assert_eq!(ttl(raw), None);
+    }
     cache.accept(&Query::Discover, &data, 20, true, "request", "reply").unwrap();
     assert!(cache.hit(&Query::Discover, 29).is_some());
     assert!(cache.hit(&Query::Discover, 30).is_none());

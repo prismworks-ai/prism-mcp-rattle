@@ -42,7 +42,7 @@ fn number(v: &Value<'_>, k: &str) -> Check<Option<u64>> {
     match v.get(k) {
         None => Ok(None),
         Some(Value::Number(raw)) => {
-            let n = raw.parse::<u64>().map_err(|_| BAD)?;
+            let n = crate::decimal::Decimal::natural(raw).ok_or(BAD)?;
             if n > 9007199254740991 {
                 return Err(LIMIT);
             }
@@ -410,9 +410,6 @@ pub(super) fn answer(op: &Operation, v: &Value<'_>) -> Check<Answer> {
                     return Err(BAD);
                 }
                 items.push(item);
-            }
-            if items.is_empty() {
-                return Err(BAD);
             }
             Ok(Answer::Read(items))
         }

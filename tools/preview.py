@@ -18,7 +18,7 @@ import peer_checks
 import stability
 import verify
 
-VERSION = "0.1.0-preview.12"
+VERSION = "0.1.0-preview.15"
 NAME = "prism-mcp-rattle-" + VERSION
 DEST = verify.ROOT / "build/preview" / VERSION
 SDK_LICENSE = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
@@ -34,7 +34,9 @@ REMOTE = ("docs/remote.md", "tools/peer/remote.mjs", "tools/peer/remote-server.m
 COMPAT = ("docs/compatibility.md", "tools/peer/legacy.mjs", "tools/compat/__init__.py",
           "tools/compat/__main__.py", "tools/compat/legacy.py", "tools/compat/store.py", "tools/compat/tasks.py",
           "tools/compat/pins.json", "tools/compat/test_legacy.py", "tools/compat/test_tasks.py")
-REVIEW = ("docs/stability.md", "docs/api-review.json", "tools/rehearsal.py",
+REVIEW = ("tools/referee/__init__.py", "tools/referee/__main__.py", "tools/referee/client.py",
+          "tools/referee/oauth.py", "tools/referee/test_client.py", "tools/conformance.py", "tools/test_conformance.py", "tools/referee/package.json",
+          "tools/referee/package-lock.json", "docs/conformance.md", "docs/stability.md", "docs/api-review.json", "tools/rehearsal.py",
           "tools/stability.py", "tools/test_stability.py")
 SOURCE = (*REVIEW, *COMPAT, *REMOTE, *verify.INPUTS, *peer_checks.INPUTS, *kit.INPUTS,
           ".bazelversion", ".gitattributes", ".gitignore", "BUILD.bazel", "MODULE.bazel",
@@ -46,7 +48,7 @@ SOURCE = (*REVIEW, *COMPAT, *REMOTE, *verify.INPUTS, *peer_checks.INPUTS, *kit.I
           "docs/schema/README.md", "docs/schema/inventory.json", "docs/server.md",
           "docs/setup.md", "docs/tooling.md", "docs/verification.md", "docs/wire-decisions.md",
           "tools/api_docs.py", "tools/launch.py", "tools/peer/interaction.mjs", "tools/preview.py",
-          "tools/test_preview.py", "tools/test_tools.py", "tools/schema/compare.mjs",
+          "tools/test_preview.py", "tools/test_tools.py", "tools/schema/compare.mjs", "tools/schema/alignment.mjs",
           "tools/schema/generate.mjs", "tools/schema/inventory.mjs", "tools/schema/package-lock.json",
           "tools/schema/package.json", "tools/schema/parse.mjs", "tools/schema/schema.test.mjs")
 
@@ -126,7 +128,7 @@ def rebuild(files):
 
 def dependencies(source):
     packages = {}
-    for project in ("schema", "peer", "starter"):
+    for project in ("schema", "peer", "referee", "starter"):
         directory = "starter" if project == "starter" else f"tools/{project}"
         lock = json.loads(source[f"{directory}/package-lock.json"])
         packages[project] = [

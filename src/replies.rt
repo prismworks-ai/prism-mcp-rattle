@@ -13,6 +13,12 @@ pub(super) fn fault(id: &str, code: i32, message: &str) -> String {
     format!(r#"{{"jsonrpc":"2.0","id":{},"error":{{"code":{},"message":{}}}}}"#, id, code, quote(message))
 }
 
+// Do not distinguish a hidden registration from an unknown one. Only the
+// caller's own validated, bounded read URI is returned (SEP-2164).
+pub(super) fn unavailable_resource(id: &str, uri: &str) -> String {
+    format!(r#"{{"jsonrpc":"2.0","id":{},"error":{{"code":-32602,"message":"Invalid parameters.","data":{{"uri":{}}}}}}}"#, id, quote(uri))
+}
+
 pub(super) fn internal(id: &str) -> String {
     fault(id, -32603, "Internal error")
 }

@@ -347,7 +347,37 @@ fn hostile_streams() {
     }
 }
 
+fn form_values() {
+    // The pinned generated JSON Schema narrows these submitted numbers.
+    // The field's declared schema decides whether a fraction is legal.
+    let submit = |schema: &str, data: &str| {
+        let question = Challenge::Form("Review?".to_string(), schema.to_string());
+        let reply = format!(r#"{{"action":"accept","content":{{"x":{}}}}}"#, data);
+        question.answer(&json::decode(&reply).unwrap())
+    };
+    let numeric = r#"{"type":"object","properties":{"x":{"type":"number"}}}"#;
+    let answer = submit(numeric, "1.25");
+    assert_eq!(answer, Some(Decision::Submit(vec![("x".to_string(), Scalar::Number("1.25".to_string()))])));
+    assert!(submit(numeric, "null").is_none());
+    let integer = numeric.replace("number", "integer");
+    assert!(submit(&integer, "1.25").is_none());
+    assert!(submit(&integer, "2.0").is_some());
+    let string = r#"{"type":"object","properties":{"x":{"type":"string","minLength":1,"maxLength":1.0}}}"#;
+    assert!(submit(string, r#""é""#).is_some());
+    assert!(submit(string, r#""""#).is_none());
+    assert!(submit(string, r#""ab""#).is_none());
+    assert!(submit(&string.replace("1.0", "1.5"), r#""a""#).is_none());
+    for choices in [r#""enum":["a","b"]"#, r#""anyOf":[{"const":"a","title":"A"},{"const":"b","title":"B"}]"#] {
+        let raw = r#"{"type":"object","properties":{"x":{"type":"array","minItems":1,"maxItems":1,"items":{"type":"string",CHOICES}}}}"#.replace("CHOICES", choices);
+        assert!(submit(&raw, r#"["a"]"#).is_some());
+        assert!(submit(&raw, "[]").is_none());
+        assert!(submit(&raw, r#"["a","b"]"#).is_none());
+        assert!(submit(&raw.replace("1", "-1"), r#"["a"]"#).is_none());
+    }
+}
+
 pub(super) fn check() {
+    form_values();
     attempts();
     parallel();
     boundaries();

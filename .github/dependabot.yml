@@ -10,6 +10,7 @@ updates:
   - package-ecosystem: npm
     directories:
       - /tools/peer
+      - /tools/referee
       - /tools/schema
       - /starter
     schedule:

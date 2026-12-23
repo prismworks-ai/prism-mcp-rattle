@@ -28,9 +28,9 @@ These commands work offline with the Python standard library. Open `build/api/in
 | Change | Evidence to include |
 | --- | --- |
 | Driver, framing, policy or proof | A positive and negative case. Run `python3 tools/verify.py` for the checked build, permit reuse and mutation controls. State what remains outside the proof. |
-| Schema or generator | Follow [the pinned generation procedure](docs/schema/README.md). Never hand-edit the reference or generated files. Explain differences by protocol revision. |
+| Schema or generator | Follow [the pinned generation procedure](docs/schema/README.md). Keep both upstream inputs intact. Review each new or removed difference in `tools/schema/alignment.mjs` against the dated protocol and add wire tests. Run `npm --prefix tools/schema test`. |
 | Public declarations | Add documented examples and migration guidance. Compare against [the reviewed snapshot](docs/api-review.json). Explain new enum cases and any effect on exhaustive matches. |
-| Interoperability | Identify revision, roles and transport. Follow [peer testing](docs/peer.md). Separate an unavailable fixture from a wire defect. |
+| Interoperability | Identify revision, roles and transport. Follow [peer testing](docs/peer.md) and [client and server conformance](docs/conformance.md). Separate an unavailable fixture from a wire defect. |
 | Optional host | Use the [HTTP](docs/remote.md) or [compatibility](docs/compatibility.md) checks with a matching extracted runtime. Include cancellation, teardown and disabled behavior where relevant. |
 | Documentation or packaging | Exercise the changed commands from a clean directory. Update the [source inventory](tools/preview.py) if a new file belongs in the distributable archive. |
 

@@ -14,5 +14,6 @@ __pycache__/
 /.venv/
 /tools/schema/node_modules/
 /tools/peer/node_modules/
+/tools/referee/node_modules/
 /tools/peer/dist/
 /starter/node_modules/

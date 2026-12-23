@@ -46,12 +46,13 @@ struct Waiting {
 pub(super) struct Rounds {
     pub(super) gate: Option<Gate>,
     waiting: Vec<Waiting>,
+    pub(super) public_keys: bool,
     pub(super) deprecated: (bool, bool),
 }
 
 impl Rounds {
     pub(super) fn new() -> Self {
-        Self { gate: None, waiting: Vec::new(), deprecated: (false, false) }
+        Self { public_keys: false, gate: None, waiting: Vec::new(), deprecated: (false, false) }
     }
     pub(super) fn clear(&mut self) {
         self.waiting.clear();
@@ -198,7 +199,7 @@ impl Rounds {
             let Some(raw) = q.encode() else {
                 return Some(replies::internal(id));
             };
-            let wire = format!("{}-{}", prefix, keys.len());
+            let wire = if self.public_keys { name.clone() } else { format!("{}-{}", prefix, keys.len()) };
             encoded.push(format!("{}:{}", quote(&wire), raw));
             keys.push((wire, name, q));
         }

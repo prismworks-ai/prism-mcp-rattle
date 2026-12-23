@@ -4,7 +4,7 @@ To try the packaged demo with Python and Docker, follow [the preview guide](prev
 
 ## Explore the contract today
 
-Run `python3 tools/verify.py --example` from the repository root. Look for `client: ok` and `catalog: ok` from the [local tutorial and catalog tests](catalog.md). Then expect `JSON probe: 72 cases passed` and `Protocol probe: 140 cases passed`. The [probe](wire-decisions.md) round-trips each request and expected response independently, including the numeric and string IDs. The [protocol probe](protocol.md#implemented-wire-checks) also checks that the string ID `"3"` stays distinct from `3`, the unsupported version produces the expected error and only the permitted stock case receives a permit. The separate static check below compares message shapes with the JSON Schema.
+Run `python3 tools/verify.py --example` from the repository root. Look for `client: ok` and `catalog: ok` from the [local tutorial and catalog tests](catalog.md). Then expect `JSON probe: 72 cases passed` and `Protocol probe: 220 cases passed`. The [probe](wire-decisions.md) round-trips each request and expected response independently, including the numeric and string IDs. The [protocol probe](protocol.md#implemented-wire-checks) also checks that the string ID `"3"` stays distinct from `3`, the unsupported version produces the expected error and only the permitted stock case receives a permit. The separate static check below compares message shapes with the JSON Schema.
 
 Open [stock.json](examples/stock.json). Each case is independent. Only `request` and `expected` are wire messages. The fixture supplies `policy` separately and records the expected invocation count in `handlerEntries`. The static checker validates those expectations. The [stdio harness](../tools/server_cases.py) measures actual handler entries separately on stderr in test mode. All seven fixtures run against fresh processes. The array groups synthetic test cases and must never be sent as a JSON-RPC batch.
 
@@ -17,15 +17,13 @@ Open [stock.json](examples/stock.json). Each case is independent. Only `request`
 | unknown / hidden | Both return the same public error. An observer can inspect the local policy decision. |
 | unsupported-version | The server includes the requested version and supported set in the error. |
 
-From the project root, run this check with `curl` and `uv`. It downloads the [pinned JSON Schema](schema/README.md) to a temporary directory and uses an isolated Python dependency. The checker verifies both file digests before using the definitions.
+The source archive includes both [pinned references](schema/README.md). Run the following command from the project root. Only the Python dependency may require a download.
 
 ```sh
-workdir="$(mktemp -d)" &&
-curl -fsSL https://raw.githubusercontent.com/modelcontextprotocol/modelcontextprotocol/2bbace557bbf2cb5d03d6f9b48905415cd7607b0/schema/2026-07-28/schema.json -o "$workdir/schema.json" &&
-uv run --no-project --with jsonschema==4.25.1 python docs/examples/check.py "$workdir/schema.json"
+uv run --no-project --with jsonschema==4.25.1 python docs/examples/check.py
 ```
 
-For offline use with Python 3 and `jsonschema` 4 already installed, pass a saved copy to `python3 docs/examples/check.py /path/to/schema.json`. Expect seven passing pairs. This checks message shapes and selected example invariants. The Docker suite separately checks 22 stdio scenarios and truncated EOF. [Run the optional TypeScript peer suite](peer.md) to exercise both the Rattle server and client with the official SDK. The fixture checker cannot establish that a handler ran.
+For offline use with Python 3 and `jsonschema` 4 already installed, run `python3 docs/examples/check.py`. Expect seven passing pairs. This checks message shapes and selected example invariants. The Docker suite separately checks 22 stdio scenarios and truncated EOF. [Run the optional TypeScript peer suite](peer.md) to exercise both the Rattle server and client with the official SDK. The fixture checker cannot establish that a handler ran.
 
 ## Build a local app
 

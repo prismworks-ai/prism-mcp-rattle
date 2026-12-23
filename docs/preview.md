@@ -1,10 +1,10 @@
 # Package and evaluate the research preview
 
-Version `0.1.0-preview.12` is a [GitHub pre-release](https://github.com/prismworks-ai/prism-mcp-rattle/releases/tag/v0.1.0-preview.12). Package version, MCP revision `2026-07-28` and the stock example's server identity `0.1.0` are separate. The archives are unsigned. Original project material uses [Apache-2.0](../LICENSE). Independent build qualification remains open. Use synthetic data only.
+The local candidate is `0.1.0-preview.15`. Version `0.1.0-preview.12` remains the published [GitHub pre-release](https://github.com/prismworks-ai/prism-mcp-rattle/releases/tag/v0.1.0-preview.12). Package version, MCP revision `2026-07-28` and the stock example's server identity `0.1.0` are separate. The archives are unsigned. Original project material uses [Apache-2.0](../LICENSE). Independent build qualification remains open. Use synthetic data only.
 
 The source package includes the [synchronous operation examples](primitives.md), [paging and cache guide](pagination.md) and [interactions](interactions.md). Pair the source with the matching runtime for [loopback HTTP and the protected demo](remote.md). The [compatibility matrix](compatibility.md) uses the same pair for registered queries, deprecated input, durable Tasks and legacy stdio. The optional HTTP dependencies install separately. The runtime launcher defaults to the stock demo. The [interaction fixture](peer.md#check-interactions-against-a-packaged-server) selects a separate test profile. Review the new `Reply`, `Challenge` and `Decision` variants and discovery flags before upgrading clients that use exhaustive matching or construct `Features` directly.
 
-Read the [stability decision and migration guide](stability.md) before upgrading. Preview.11 corrects HTTP request metadata errors and includes the offline API review tooling. Preview.12 adds licensing, contribution guidance and project checks. Rattle declarations and executable are unchanged from preview.10.
+Read the [stability decision and migration guide](stability.md) before upgrading. Preview.11 corrects HTTP request metadata errors and includes the offline API review tooling. Preview.12 adds licensing, contribution guidance and project checks. Preview.13 adds [server conformance fixtures](conformance.md) and changes the executable. Preview.14 adds the [client referee](conformance.md#run-the-client-scenarios). Preview.15 bundles both [pinned schema inputs](schema/README.md) and updates numeric validation. The reviewed Rattle declarations are unchanged. Use matching source and runtime versions.
 
 ## Choose a package
 
@@ -58,9 +58,11 @@ python3 tools/preview.py
 python3 tools/preview.py --check
 ```
 
-The [packager](../tools/preview.py) writes to `build/preview/0.1.0-preview.12/`. It checks live report fields and hashes, rebuilds in the pinned compiler container, compares executable bytes by digest and tests the binary in the restricted runtime. It includes a fixed set of public paths, normalizes archive metadata, verifies the staged output and renames the completed directory into place. Files outside the allowlist stay out, including local settings, installed packages, caches and Git history. The source snapshot uses a canonical map of relative paths to SHA-256 digests and needs no Git commit.
+The [packager](../tools/preview.py) writes to `build/preview/0.1.0-preview.15/`. It checks live report fields and hashes, rebuilds in the pinned compiler container, compares executable bytes by digest and tests the binary in the restricted runtime. It includes a fixed set of public paths, normalizes archive metadata, verifies the staged output and renames the completed directory into place. Files outside the allowlist stay out, including local settings, installed packages, caches and Git history. The source snapshot uses a canonical map of relative paths to SHA-256 digests and needs no Git commit.
 
 `--check` compares both archives and checksums with the live checkout and reports offline. It never extracts files to disk. Repeating a build accepts an identical destination. If it differs, use a fresh directory with `--output PATH` for both commands. Keep each version separate. Compare hashes under the same Python, compression library, compiler, schema and Node pins. Do not assume different host tool versions emit byte-identical gzip streams or reports.
+
+After extraction run the [client and server conformance checks](conformance.md) on the candidate. Their reports are separate from the archives.
 
 ## What reviewers should inspect
 

@@ -80,7 +80,7 @@ This checks the compiler digest, builds a bundled program with proofs enabled an
 python3 tools/verify.py
 ```
 
-Look for `interactions: ok`, `pagination: ok`, `primitives: ok`, `client: ok`, `catalog: ok`, `stock-handler-entry`, `server: ok`, `wire: ok`, `framing: ok`, `stock: ok`, `Draft 2020-12: 1518 validation cases passed`, `JSON probe: 72 cases passed` and `Protocol probe: 140 cases passed`. The process tests print `Stdio server: 22 cases passed and truncated EOF rejected` and `Rattle client: 6 supervised scenarios passed`. Expect `Catalog: compiler rejected permit reuse` followed by **17** lines beginning with `Rejected mutation`. These rejections are expected. The verifier changes one rule at a time in a temporary copy and checks that the proof fails for the intended reason. Success ends with the following line.
+Look for `interactions: ok`, `pagination: ok`, `primitives: ok`, `client: ok`, `catalog: ok`, `stock-handler-entry`, `server: ok`, `wire: ok`, `framing: ok`, `stock: ok`, `Draft 2020-12: 1518 validation cases passed`, `JSON probe: 72 cases passed` and `Protocol probe: 220 cases passed`. The process tests print `Stdio server: 22 cases passed and truncated EOF rejected` and `Rattle client: 6 supervised scenarios passed`. Expect `Catalog: compiler rejected permit reuse` followed by **17** lines beginning with `Rejected mutation`. These rejections are expected. The verifier changes one rule at a time in a temporary copy and checks that the proof fails for the intended reason. Success ends with the following line.
 
 ```text
 Recorded V1 evidence for the decoded stock decision in build/evidence.json.

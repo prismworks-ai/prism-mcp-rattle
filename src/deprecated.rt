@@ -46,9 +46,9 @@ pub(super) fn parse(input: &Value<'_>) -> Option<Challenge> {
             let [m] = messages.as_slice() else { return None; };
             if !only(m, &["role", "content"]) { return None; }
             let Value::Number(raw) = p.get("maxTokens")? else { return None; };
-            let max = raw.parse::<u32>().ok()?;
+            let max = crate::decimal::Decimal::natural(raw)?;
             if !(1..=1024).contains(&max) { return None; }
-            Some(Challenge::Sample(text(m, "user")?.to_string(), max))
+            Some(Challenge::Sample(text(m, "user")?.to_string(), max as u32))
         }
         _ => None,
     }
@@ -61,7 +61,8 @@ pub(super) fn roots(v: &Value<'_>) -> Option<Decision> {
     let mut list = Vec::new();
     for item in items {
         let uri = item.text("uri")?;
-        if !only(item, &["uri"]) || !uri.starts_with("file:///") || !bounded(uri)
+        if !only(item, &["uri", "name"]) || !item.optional_text("name")
+            || item.text("name").is_some_and(|s| !bounded(s)) || !uri.starts_with("file:///") || !bounded(uri)
             || !crate::template::uri(uri) || list.iter().any(|u| u == uri) { return None; }
         list.push(uri.to_string());
     }
@@ -70,6 +71,7 @@ pub(super) fn roots(v: &Value<'_>) -> Option<Decision> {
 
 pub(super) fn answer(v: &Value<'_>) -> Option<Decision> {
     let model = v.text("model")?;
-    if !only(v, &["model", "role", "content"]) || model.is_empty() || model.len() > 128 { return None; }
+    if !only(v, &["model", "role", "content", "stopReason"]) || !v.optional_text("stopReason")
+        || v.text("stopReason").is_some_and(|s| !bounded(s)) || model.is_empty() || model.len() > 128 { return None; }
     Some(Decision::Sample(model.to_string(), text(v, "assistant")?.to_string()))
 }

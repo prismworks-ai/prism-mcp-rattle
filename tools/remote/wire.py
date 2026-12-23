@@ -191,6 +191,12 @@ def terminal(message, request):
             meta = params.get("_meta")
             require(isinstance(meta, dict) and meta.get("io.modelcontextprotocol/subscriptionId") == request["id"]
                     and type(meta.get("io.modelcontextprotocol/subscriptionId")) is type(request["id"]))
+        elif message["method"] == "notifications/message":
+            levels = ("debug", "info", "notice", "warning", "error", "critical", "alert", "emergency")
+            threshold = request["params"]["_meta"].get("io.modelcontextprotocol/logLevel")
+            level = params.get("level")
+            require(threshold in levels and level in levels and levels.index(level) >= levels.index(threshold)
+                    and "data" in params and ("logger" not in params or isinstance(params["logger"], str)))
         else:
             token = request["params"]["_meta"].get("progressToken")
             require(message["method"] == "notifications/progress" and token is not None

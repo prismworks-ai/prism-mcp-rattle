@@ -2,7 +2,7 @@
 import asyncio
 import re
 import ssl
-from contextlib import aclosing
+from contextlib import aclosing, asynccontextmanager
 
 from . import wire
 from .auth import body, origin, session
@@ -51,6 +51,12 @@ class Remote:
         result["tools"] = accepted
         return changed or len(accepted) != len(tools)
 
+    @asynccontextmanager
+    async def _post(self, http, headers, raw):
+        async with http.post(self.base + "/mcp", headers=headers, ssl=self.tls,
+                             data=raw, allow_redirects=False) as response:
+            yield response
+
     async def exchange(self, raw, *, names=None):
         """One POST. Use aclosing on early exit to cancel the HTTP stream."""
         msg = wire.decode(raw)
@@ -61,8 +67,7 @@ class Remote:
         headers.update({"Content-Type": "application/json", "Accept": wire.ACCEPT})
         if self.token:
             headers["Authorization"] = "Bearer " + self.token
-        async with session() as http, http.post(self.base + "/mcp", headers=headers, ssl=self.tls,
-                                                data=raw, allow_redirects=False) as res:
+        async with session() as http, self._post(http, headers, raw) as res:
             if "id" not in msg:
                 if res.status != 202 or await body(res, 0):
                     raise HTTPFailure(res.status)

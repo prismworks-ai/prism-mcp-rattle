@@ -13,6 +13,8 @@ npm --prefix tools/peer ci --ignore-scripts --no-audit --no-fund
 npm --prefix tools/peer test
 ```
 
+When Docker uses a non-default local socket, export its `unix:///` address in `DOCKER_HOST` in the same shell. The TypeScript stdio tests forward that override to the source builder and the interaction and legacy launchers.
+
 The suite compiles the fixtures and starts four fresh pairs in sequence. Each pair builds the same Rattle executable inside an isolated Linux container. Allow several minutes. A passing run includes these lines.
 
 ```text
@@ -30,7 +32,7 @@ The ordinary [Rattle client tutorial](client.md) and proof checks run without No
 After installing the pinned peer dependencies, [verify and extract the Linux runtime](preview.md#verify-and-run-the-prebuilt-demo). From the source root, supply its trusted directory to the separate [interaction fixture](../tools/peer/interaction.mjs).
 
 ```sh
-node tools/peer/interaction.mjs /path/to/prism-mcp-rattle-0.1.0-preview.12-linux-amd64
+node tools/peer/interaction.mjs /path/to/prism-mcp-rattle-0.1.0-preview.15-linux-amd64
 ```
 
 This uses the official client with the packaged `--interactions` server. It checks three distinct tool request IDs, a synthetic form and URL acceptance, one handler entry, a narrowed filter and graceful closure. It never navigates to a URL. Never use these automatic decisions with a live server. This optional smoke test runs separately from `build/peer.json` and covers one direction.

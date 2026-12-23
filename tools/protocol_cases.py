@@ -45,7 +45,53 @@ def result(token="1", **fields):
     return '{"jsonrpc":"2.0","id":' + token + ',"result":' + compact(fields) + '}'
 
 
+def alignment_cases():
+    # Opaque JSON admits fractions and explicit nulls inside an object.
+    caps = {"extensions": {"com.example/options": {"nested": [None, {"value": 1.25}]}}}
+    yield Case(request(meta={**META, CAPS: caps}), "request")
+    for value in (None, 1.25, []):
+        bad = {"extensions": {"com.example/options": value}}
+        yield reject(request(meta={**META, CAPS: bad}), "capabilities", CAPS_PATH)
+    for value in ("opaque", -1, 0):
+        yield Case(request(meta={**META, "progressToken": value}), "request")
+    for code in (False, None, "1", 0.25):
+        yield pair(request(), compact({"jsonrpc": "2.0", "id": 1, "error": {"code": code, "message": "err"}}),
+                   "response_envelope")
+    # Walk every concrete CacheableResult, including read and discovery.
+    cached = [
+        (request(), dict(capabilities={}, supportedVersions=[REVISION])),
+        (request("tools/list"), dict(tools=[])),
+        (request("resources/list"), dict(resources=[])),
+        (request("resources/templates/list"), dict(resourceTemplates=[])),
+        (request("prompts/list"), dict(prompts=[])),
+        (request("resources/read", uri="stock://a"), dict(contents=[])),
+    ]
+    for source, fields in cached:
+        for ttl in (2.0, -1, 0.25, None, True, 2**64):
+            reply = result(resultType="complete", cacheScope="private", ttlMs=ttl, **fields)
+            yield pair(source, reply, "complete" if ttl == 2 else "result_shape", "" if ttl == 2 else "/result")
+        yield pair(source, result(resultType="future", cacheScope="private", ttlMs=0, **fields),
+                   "unknown_result", "/result/resultType")
+    call = request("tools/call", name="x")
+    complete = request("completion/complete", ref={"type": "ref/prompt", "name": "lookup"},
+                       argument={"name": "sku", "value": "A"})
+    for n, ok in [(0, True), (2.0, True), (2**53-1, True), (-1, False), (1.1, False),
+                  (2**53, False), (None, False), (True, False)]:
+        item = {"uri": "stock://a", "name": "demo", "size": n}
+        for source, fields in [
+            (request("resources/list"), dict(resources=[item], ttlMs=0, cacheScope="private")),
+            (call, dict(content=[dict(item, type="resource_link")])),
+            (complete, dict(completion={"values": [], "total": n})),
+        ]:
+            yield pair(source, result(resultType="complete", **fields),
+                       "complete" if ok else "result_shape", "" if ok else "/result")
+    for source in [complete, request("prompts/get", name="p"),
+                   request("subscriptions/listen", notifications={"toolsListChanged": True})]:
+        yield pair(source, result(resultType="future"), "unknown_result", "/result/resultType")
+
+
 def cases(fixtures):
+    yield from alignment_cases()
     for row in json.loads(fixtures):
         label = row["label"]
         source = compact(row["request"])

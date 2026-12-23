@@ -6,7 +6,9 @@ Build an [MCP](https://modelcontextprotocol.io/specification/2026-07-28) client 
 
 [Download preview.12](https://github.com/prismworks-ai/prism-mcp-rattle/releases/tag/v0.1.0-preview.12) · [Get started](docs/setup.md) · [Review coverage](docs/stability.md) · [Contribute](CONTRIBUTING.md) · [Apache-2.0](LICENSE)
 
-> **Research preview.** Use synthetic inputs in an isolated environment. The HTTP demo passed **6 of 37** scored server conformance scenarios in a shared run and **10 of 37** in isolation. Client conformance is still open. See [the results and limitations](docs/stability.md#external-conformance-results). Rattle is an unmaintained research preview with known soundness gaps. This is an independent PrismWorks project.
+> **Research preview.** Use synthetic inputs in an isolated environment. On the frozen MCP 2026-07-28 [HTTP suite](docs/conformance.md), local preview.15 passed **32 of 32 client scenarios** and **37 of 37 server scenarios**. These measurements cover synthetic fixtures with skipped checks and server warnings. Published preview.12 predates both fixtures. See [the results and limitations](docs/stability.md#external-conformance-results). Rattle is an unmaintained research preview with known soundness gaps. This is an independent PrismWorks project.
+
+The [schema alignment guide](docs/schema/README.md#reference-differences) explains the 41 reviewed differences between the pinned TypeScript and JSON Schema references and how to export a derived schema for validation.
 
 ## What the proof covers
 
@@ -54,7 +56,7 @@ python3 tools/verify.py
 python3 tools/api_docs.py
 ```
 
-Expect `hello` from the compiler check, then `interactions: ok`, `pagination: ok`, `primitives: ok`, `client: ok`, `catalog: ok`, `server: ok`, `wire: ok`, `framing: ok`, `stock: ok`, `Draft 2020-12: 1518 validation cases passed`, `JSON probe: 72 cases passed`, `Protocol probe: 140 cases passed`, 22 stdio scenarios plus truncated EOF rejection, six supervised client scenarios, a compiler rejection of permit reuse and 17 rejected mutations of [the stock rules](src/stock.rt). Open `build/api/index.html` to see the contract and `build/evidence.json` for the hashes. See the [setup guide](docs/setup.md) for prerequisites, [expected output](docs/setup.md#check-your-setup) and [troubleshooting](docs/setup.md#troubleshooting).
+Expect `hello` from the compiler check, then `interactions: ok`, `pagination: ok`, `primitives: ok`, `client: ok`, `catalog: ok`, `server: ok`, `wire: ok`, `framing: ok`, `stock: ok`, `Draft 2020-12: 1518 validation cases passed`, `JSON probe: 72 cases passed`, `Protocol probe: 220 cases passed`, 22 stdio scenarios plus truncated EOF rejection, six supervised client scenarios, a compiler rejection of permit reuse and 17 rejected mutations of [the stock rules](src/stock.rt). Open `build/api/index.html` to see the contract and `build/evidence.json` for the hashes. See the [setup guide](docs/setup.md) for prerequisites, [expected output](docs/setup.md#check-your-setup) and [troubleshooting](docs/setup.md#troubleshooting).
 
 For a quick edit and test cycle, run `python3 tools/verify.py --example`. It checks the contracts and executes the examples once. Run the full suite above to refresh the evidence.
 
@@ -78,7 +80,7 @@ Read the [wire examples](docs/examples/stock.json) and [walkthrough](docs/develo
 | Inspect the 21 method names or regenerate the Rattle descriptors | [Schema inventory and generation](docs/schema/README.md) |
 | Verify both directions with the official TypeScript SDK | [Peer test and expected outcomes](docs/peer.md) |
 | Build or inspect the preview archives | [Packaging and verification](docs/preview.md) |
-| Pick up the next work item | [Implementation plan](docs/implementation-plan.md) |
+| Pick up the next work item | [Implementation plan and next priorities](docs/implementation-plan.md#next-priorities) |
 | Register a query, defer a tool or connect a legacy peer | [Optional compatibility](docs/compatibility.md) |
 | Design a client, server or extension | [Architecture and decision record](docs/architecture.md) |
 | Check feature scope, errors and revision behavior | [Protocol design](docs/protocol.md) and [schema provenance](docs/schema/README.md) |

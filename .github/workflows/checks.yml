@@ -47,7 +47,7 @@ jobs:
         run: |
           python3 -m venv .venv
           .venv/bin/python -m pip install --require-hashes -r tools/remote/requirements.txt
-          .venv/bin/python -m unittest tools.remote.test_remote
+          .venv/bin/python -m unittest tools.remote.test_remote tools.test_conformance tools.referee.test_client
 
   verify:
     name: Checked Rattle build
@@ -81,3 +81,6 @@ jobs:
           .venv/bin/python -m tools.remote build/runtime/*-linux-amd64 --peer
           .venv/bin/python -m tools.compat build/runtime/*-linux-amd64 --tasks --peer
           python3 tools/stability.py --evidence
+          npm --prefix tools/referee ci --ignore-scripts --no-audit --no-fund
+          .venv/bin/python -m tools.conformance build/runtime/*-linux-amd64
+          .venv/bin/python -m tools.referee build/runtime/*-linux-amd64

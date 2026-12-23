@@ -1,6 +1,7 @@
 import { readFileSync, writeFileSync, renameSync, rmSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { emitRattle, inventory } from "./inventory.mjs";
+import { align } from "./compare.mjs";
+import { emitRattle, inventory, pinned } from "./inventory.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const read = file => readFileSync(root + file);
@@ -20,6 +21,10 @@ function generate(args) {
     throw Error("Usage: node generate.mjs --check | --write");
   const pin = JSON.parse(read("docs/schema/pin.json"));
   const data = inventory(read("docs/schema/schema.ts"), pin);
+  // Never update generated descriptors before the paired upstream review passes.
+  const schema = JSON.parse(pinned(read("docs/schema/schema.json"), pin.jsonSchema, "schema.json"));
+  const { findings } = align(data, schema);
+  console.log(findings.length, "reviewed reference differences, 0 unclassified.");
   const outputs = new Map([
     ["docs/schema/inventory.json", render(data.model)],
     ["src/wire.rt", emitRattle(data)],
