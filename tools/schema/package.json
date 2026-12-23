@@ -2,12 +2,18 @@
   "name": "prism-mcp-rattle-schema",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=22" },
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "generate": "node generate.mjs --write",
     "check": "node generate.mjs --check",
     "compare": "node compare.mjs",
-    "test": "node --test schema.test.mjs && node generate.mjs --check"
+    "test": "node --test schema.test.mjs && node generate.mjs --check && npm run typecheck",
+    "typecheck": "node node_modules/typescript/bin/tsc --noEmit --strict --target ES2022 ../../docs/schema/schema.ts"
   },
-  "devDependencies": { "typescript": "5.9.3" }
+  "devDependencies": {
+    "typescript": "7.1.2",
+    "typescript-ast": "npm:typescript@5.9.3"
+  }
 }
