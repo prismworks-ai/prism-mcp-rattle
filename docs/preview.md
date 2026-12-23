@@ -1,6 +1,6 @@
 # Package and evaluate the research preview
 
-The local candidate is `0.1.0-preview.15`. Version `0.1.0-preview.12` remains the published [GitHub pre-release](https://github.com/prismworks-ai/prism-mcp-rattle/releases/tag/v0.1.0-preview.12). Package version, MCP revision `2026-07-28` and the stock example's server identity `0.1.0` are separate. The archives are unsigned. Original project material uses [Apache-2.0](../LICENSE). Independent build qualification remains open. Use synthetic data only.
+Download [v0.1.0-preview.15 from GitHub Releases](https://github.com/prismworks-ai/prism-mcp-rattle/releases/tag/v0.1.0-preview.15). Package version, MCP revision `2026-07-28` and the stock example's server identity `0.1.0` are separate. The archives are unsigned. Original project material uses [Apache-2.0](../LICENSE). Independent build qualification remains open. Use synthetic data only.
 
 The source package includes the [synchronous operation examples](primitives.md), [paging and cache guide](pagination.md) and [interactions](interactions.md). Pair the source with the matching runtime for [loopback HTTP and the protected demo](remote.md). The [compatibility matrix](compatibility.md) uses the same pair for registered queries, deprecated input, durable Tasks and legacy stdio. The optional HTTP dependencies install separately. The runtime launcher defaults to the stock demo. The [interaction fixture](peer.md#check-interactions-against-a-packaged-server) selects a separate test profile. Review the new `Reply`, `Challenge` and `Decision` variants and discovery flags before upgrading clients that use exhaustive matching or construct `Features` directly.
 
@@ -29,8 +29,8 @@ sha256sum -c SHA256SUMS
 Use the command for your operating system. Both files should pass. Then run the following in the same directory.
 
 ```sh
-tar -xzf prism-mcp-rattle-0.1.0-preview.12-linux-amd64.tar.gz
-cd prism-mcp-rattle-0.1.0-preview.12-linux-amd64
+tar -xzf prism-mcp-rattle-0.1.0-preview.15-linux-amd64.tar.gz
+cd prism-mcp-rattle-0.1.0-preview.15-linux-amd64
 python3 -I launch.py --check
 python3 -I launch.py --demo
 ```

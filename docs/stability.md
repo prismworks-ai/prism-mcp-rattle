@@ -38,7 +38,7 @@ The [official suite](https://github.com/modelcontextprotocol/conformance) ran lo
 
 ### HTTP client
 
-Local preview.15 passed **32 of 32 scored scenarios** individually. The seven protocol and 25 authorization cases recorded 394 successful checks, 390 informational results, five skips and no warnings or failures. Seven authorization cases passed by deliberately refusing unsafe or exhausted flows. Seven additional unscored client scenarios were excluded.
+Preview.15 passed **32 of 32 scored scenarios** individually. The seven protocol and 25 authorization cases recorded 394 successful checks, 390 informational results, five skips and no warnings or failures. Seven authorization cases passed by deliberately refusing unsafe or exhausted flows. Seven additional unscored client scenarios were excluded.
 
 The metadata fixture omits optional roots, sampling and elicitation capabilities. The modern client also omits legacy `initialize` and `notifications/initialized` requests. Those account for all five skips. The header test also exercises two valid empty resource replies. The input retry test checks that an untagged final result triggers no retry. The SDK rejects that reply. See the [client profile](conformance.md#run-the-client-scenarios) for details. The loopback authorization fixture simulates consent over plain HTTP. This evidence does not qualify real issuers, token storage or browser flows.
 
@@ -47,7 +47,7 @@ The metadata fixture omits optional roots, sampling and elicitation capabilities
 | Profile | Shared scenarios passed | Isolated scenarios passed | Shared busy responses |
 | --- | ---: | ---: | ---: |
 | Published preview.12 stock peer, four total workers | 6 / 37 | 10 / 37 | 68 |
-| Local preview.13 through preview.15 conformance fixture, four active calls and eight total workers | 37 / 37 | 37 / 37 | 0 |
+| Preview.13 through preview.15 conformance fixture, four active calls and eight total workers | 37 / 37 | 37 / 37 | 0 |
 
 The original stock profile lacked the required fixtures. Unused cursors could hold every worker. The new profile runs the actual Rattle driver with a separate synthetic catalog. It supports the diagnostic tools, returns requested resource identifiers in read errors, accepts bounded optional reply metadata and reports progress at three milestones. A separate control exercises cursor recovery on the four-worker stock host.
 

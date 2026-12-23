@@ -1,6 +1,6 @@
 # Test both directions with the official TypeScript SDK
 
-The optional stdio suite pins [the official TypeScript SDK](https://github.com/modelcontextprotocol/typescript-sdk) packages `@modelcontextprotocol/client` and `@modelcontextprotocol/server` to **2.6.0** for MCP **2026-07-28**. The two stock policies are synthetic fixtures. The SDK supplies the TypeScript protocol implementations and transports. These packages are [test dependencies](../tools/peer/package.json).
+The optional stdio suite pins [the official TypeScript SDK](https://github.com/modelcontextprotocol/typescript-sdk) packages `@modelcontextprotocol/client` and `@modelcontextprotocol/server` to **2.6.0** for MCP **2026-07-28**. The two stock policies are synthetic fixtures. The SDK supplies the TypeScript protocol implementations and transports. The [test dependencies](../tools/peer/package.json) include TypeScript 7.1.2 and Node declarations 26.6.12. The compiler runs only when building the peer fixtures.
 
 The [legacy checks](compatibility.md#run-the-checks) use the same locked SDK in separate client and server processes pinned to MCP 2025-11-25. They cover initialization, listing and a tool call. They do not contribute to the modern peer report.
 

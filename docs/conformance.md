@@ -1,6 +1,6 @@
 # MCP conformance on loopback
 
-Use these checks to evaluate the **2026-07-28 HTTP client and server** on synthetic inputs. Use the local preview.15 source and its matching Linux amd64 runtime. The published preview.12 runtime predates this profile. See the [stability review](stability.md#external-conformance-results) for the comparison and remaining gaps.
+Use these checks to evaluate the **2026-07-28 HTTP client and server** on synthetic inputs. Use the [preview.15 source archive](preview.md) and its matching Linux amd64 runtime. The earlier preview.12 runtime predates this profile. See the [stability review](stability.md#external-conformance-results) for the comparison and remaining gaps.
 
 ## Run the suite
 

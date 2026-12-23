@@ -22,4 +22,6 @@ The source archive includes vectors derived from the [JSON Schema Test Suite](ht
 
 The optional loopback HTTP host uses separately installed Python dependencies. The source archive includes `tools/remote/requirements.txt` with pinned versions and artifact hashes. The dependency inventory records its digest. Review these packages and their licenses before redistribution.
 
+The schema project uses TypeScript 7.1.2 for type checking and an alias (`typescript-ast`) for the TypeScript 5.9.3 parser. The peer project also uses the 7.1.2 compiler. Neither compiler is bundled in the runtime.
+
 The four npm lockfiles identify the generator, starter client, optional official TypeScript client and server dependencies and the optional MCP conformance suite. Their package sources are installed separately. See `evidence/dependencies.json` in each archive for the resolved versions, integrity metadata, reported package licenses and image pins. The optional static fixture check separately requests `jsonschema==4.25.1`. Review notices again before bundling additional dependencies or images.

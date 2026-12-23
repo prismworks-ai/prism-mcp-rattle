@@ -13,7 +13,7 @@ The source package includes the unmodified upstream [TypeScript](schema.ts) and 
 
 ## Regenerate or check the inventory
 
-The Docker quickstart uses the generated files already in the checkout. For schema work, use Node.js 22+ with npm in a terminal at the project root. The [lockfile](../../tools/schema/package-lock.json) pins TypeScript 5.9.3. The generator uses the [TypeScript compiler API](https://github.com/microsoft/TypeScript/wiki/Using-the-Compiler-API) to parse declarations without executing the input or fetching its references.
+The Docker quickstart uses the generated files already in the checkout. For schema work, use Node.js 22+ with npm in a terminal at the project root. The [lockfile](../../tools/schema/package-lock.json) pins TypeScript 7.1.2 for strict, no-emit type checking. For declaration parsing, `typescript-ast` is an npm alias for TypeScript 5.9.3. It supplies the [compiler API](https://github.com/microsoft/TypeScript/wiki/Using-the-Compiler-API) the generator uses for source positions, syntax and JSDoc without executing the input or fetching its references. The test command runs the new compiler only after checking the pinned files.
 
 ```sh
 npm --prefix tools/schema ci --ignore-scripts --no-audit --no-fund

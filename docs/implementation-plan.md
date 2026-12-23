@@ -1,6 +1,6 @@
 # Implementation plan
 
-**Local candidate · preview.15 · 2026-12-23.** The [published release](preview.md) remains preview.12. The local client and server passed all scored scenarios on the dedicated [HTTP profiles](conformance.md). The [schema review](schema/README.md#reference-differences) accounts for all 41 differences between the pinned references. The wire contract remains provisional. [API stability](stability.md), production use and publication are separate decisions.
+**[Research pre-release · preview.15](preview.md) · 2026-12-23.** The client and server passed all scored scenarios on the dedicated [HTTP profiles](conformance.md). The [schema review](schema/README.md#reference-differences) accounts for all 41 differences between the pinned references. The wire contract remains provisional. [API stability](stability.md), production use and publication are separate decisions.
 
 ## Next priorities
 
@@ -87,7 +87,7 @@ Implemented and exercised locally. The [compatibility guide](compatibility.md) c
 
 ### P9 · Public research preview
 
-The [changelog](../CHANGELOG.md), [contributor guide](../CONTRIBUTING.md), [security policy](../SECURITY.md) and [code of conduct](../CODE_OF_CONDUCT.md) accompany the first public preview. The repository includes issue forms, pull request guidance and automated checks. The [next priorities](#next-priorities) apply to the local candidate. Follow the [release controls](operations.md#ci-and-release-controls) before publishing another version.
+The [changelog](../CHANGELOG.md), [contributor guide](../CONTRIBUTING.md), [security policy](../SECURITY.md) and [code of conduct](../CODE_OF_CONDUCT.md) accompany the first public preview. The repository includes issue forms, pull request guidance and automated checks. The [next priorities](#next-priorities) track remaining work after preview.15. Follow the [release controls](operations.md#ci-and-release-controls) before publishing another version.
 
 ## Definition of done for every change
 
