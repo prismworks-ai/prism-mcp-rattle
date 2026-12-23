@@ -138,6 +138,31 @@ fn rejected(driver: &mut Driver<'_>, frame: &str) {
     assert!(driver.step().unwrap().is_none());
 }
 
+fn retry_keys() {
+    let catalog = catalog::freeze(1, vec![lookup()], |c| grant_until(c, c.context.deadline)).unwrap();
+    let mut driver = Driver::new(&catalog, settings()).unwrap().with_interactions(gate).unwrap();
+    let mut client = setup(Client::new());
+    let id = request(&mut client);
+    let form = exchange(&mut driver, &mut client).unwrap();
+    let Reply::Input(items) = &form else { panic!("form"); };
+    let key = items[0].0.clone();
+    let retry = answer(&mut client, id, form, yes());
+    let frame = client.take_frame().unwrap();
+    let fresh = driver.receive(&frame.replace(&key, "other")).unwrap().unwrap();
+    assert!(driver.step().unwrap().is_none());
+    rejected(&mut driver, &frame);
+    let event = client.receive(&fresh).unwrap().unwrap().result.unwrap();
+    let Reply::Input(items) = &event else { panic!("retry"); };
+    assert_ne!(items[0].0, key);
+    let next = answer(&mut client, retry, event, yes());
+    let extra = client.take_frame().unwrap().replace(
+        r#""inputResponses":{"#, r#""inputResponses":{"extra":{"action":"accept"},"#);
+    let url = driver.receive(&extra).unwrap().unwrap();
+    let event = client.receive(&url).unwrap().unwrap().result.unwrap();
+    answer(&mut client, next, event, Decision::Opened);
+    assert!(matches!(exchange(&mut driver, &mut client), Ok(Reply::Output(_))));
+}
+
 fn parallel() {
     let service = service();
     for _ in 0..32 {
@@ -379,6 +404,7 @@ fn form_values() {
 pub(super) fn check() {
     form_values();
     attempts();
+    retry_keys();
     parallel();
     boundaries();
     malformed();

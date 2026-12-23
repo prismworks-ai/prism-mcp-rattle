@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.0-preview.16 · 2026-12-23
+
+- [Handle missing input](docs/interactions.md#retry-with-a-fresh-request-id) by issuing a replacement challenge after fresh admission. Discard incomplete batches and count attempts against the original limits.
+- Ignore unrelated answer keys on a valid retry. A missing handle cannot authorize work. Invalid, altered and replayed handles still fail.
+- Count handler entries in [HTTP regression tests](docs/conformance.md#input-retry-controls). The missing-input warning cleared. The extra-key scenario still warns because it supplies unsolicited answers and expects completion.
+- Upgrade both archives together. All 102 reviewed public declarations are unchanged. Clients must handle a new challenge when an answer is missing.
+
 ## 0.1.0-preview.15 · 2026-12-23
 
 This research pre-release includes the server and client work from local previews .13 and .14. Use [matching archives](docs/preview.md) and read the [migration notes](docs/stability.md#public-api-and-migration) before upgrading from preview.12.

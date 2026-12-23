@@ -35,6 +35,7 @@ fn grant(call: &Candidate<'_>) -> Option<u64> {
 }
 
 fn success(ctx: &Context, _: &Record) -> Result<Record, ()> {
+    eprintln!("interaction-entry");
     if ctx.cancelled() { return Err(()); }
     Ok(vec![])
 }

@@ -1,16 +1,19 @@
 # Implementation plan
 
-**[Research pre-release · preview.15](preview.md) · 2026-12-23.** The client and server passed all scored scenarios on the dedicated [HTTP profiles](conformance.md). The [schema review](schema/README.md#reference-differences) accounts for all 41 differences between the pinned references. The wire contract remains provisional. [API stability](stability.md), production use and publication are separate decisions.
+**[Research pre-release · preview.16](preview.md) · 2026-12-23.** The client and server passed all scored scenarios on the dedicated [HTTP profiles](conformance.md). The [schema review](schema/README.md#reference-differences) accounts for all 41 differences between the pinned references. The wire contract remains provisional. [API stability](stability.md), production use and publication are separate decisions.
 
 ## Next priorities
 
 | Order | Work | Acceptance check |
 | --- | --- | --- |
-| 1 | Investigate the two server input-retry warnings. | Reproduce each warning, check the expected response against the dated protocol and test missing, altered and replayed state. Retain single-use authorization and verify handler entry counts. |
-| 2 | Investigate the unscored `json-schema-2020-12` and `http-custom-header-server-validation` probes. | Separate missing fixture capabilities from wire defects. Add a minimal regression test for each supported behavior and document any exclusions. |
-| 3 | Evaluate the nine unscored Tasks scenarios against the [optional Tasks profile](compatibility.md#defer-a-tool). | Record applicability and results per scenario. Keep Tasks disabled by default and report them separately from the core scores. |
+| 1 | Investigate the unscored `json-schema-2020-12` and `http-custom-header-server-validation` probes. | Separate missing fixture capabilities from wire defects. Add a minimal regression test for each supported behavior and document any exclusions. |
+| 2 | Evaluate the nine unscored Tasks scenarios against the [optional Tasks profile](compatibility.md#defer-a-tool). | Record applicability and results per scenario. Keep Tasks disabled by default and report them separately from the core scores. |
 
 Repeat the [shared and isolated server runs](conformance.md#what-the-server-runner-checks) and [client checks](conformance.md#run-the-client-scenarios) after fixes. Compare warnings, skips and unscored results as well as pass counts. The [stability review](stability.md#external-conformance-results) records the current baseline.
+
+## Completed retry review · preview.16
+
+Reproduced both warnings against preview.15. Both probes send answers without an issued handle. The server now asks for missing input again. It ignores unrelated fields on a valid retry and discards unsolicited answers. The [negative and positive controls](conformance.md#input-retry-controls) check state rotation, tampering, replay, bounded attempts and handler entries. One warning remains because the extra-key probe expects completion with no prior challenge. Revisit it if the referee starts the scenario with a real challenge. Keep authorization bound to single-use state.
 
 ## P0 · Toolchain and independent reproduction
 
@@ -83,11 +86,11 @@ Implemented and exercised locally. The [compatibility guide](compatibility.md) c
 
 ### P8 · Stable API decision — requires P6 and evidence for all advertised features
 
-**Reviewed on 2026-12-23. Stability deferred.** The [coverage matrix, migration and maintenance policy](stability.md) track 21 wire names and 102 public declarations. Earlier builds matched across two local Docker engines on the same host. Preview.15 was checked on OrbStack. The bounded load and executable rollback drill passed. The original stock HTTP demo failed the external server requirements. The dedicated synthetic profile now has separate [results and limits](stability.md#external-conformance-results). The client runner passed all scored scenarios on the packaged loopback profile. Optional scenarios, an independent builder and proof review, supported-host qualification and sustained load and upgrade drills remain open. Production and release decisions are separate.
+**Reviewed on 2026-12-23. Stability deferred.** The [coverage matrix, migration and maintenance policy](stability.md) track 21 wire names and 102 public declarations. Earlier builds matched across two local Docker engines on the same host. Previews .15 and .16 were checked on OrbStack. The bounded load and executable rollback drill passed. The original stock HTTP demo failed the external server requirements. The dedicated synthetic profile now has separate [results and limits](stability.md#external-conformance-results). The client runner passed all scored scenarios on the packaged loopback profile. Optional scenarios, an independent builder and proof review, supported-host qualification and sustained load and upgrade drills remain open. Production and release decisions are separate.
 
 ### P9 · Public research preview
 
-The [changelog](../CHANGELOG.md), [contributor guide](../CONTRIBUTING.md), [security policy](../SECURITY.md) and [code of conduct](../CODE_OF_CONDUCT.md) accompany the first public preview. The repository includes issue forms, pull request guidance and automated checks. The [next priorities](#next-priorities) track remaining work after preview.15. Follow the [release controls](operations.md#ci-and-release-controls) before publishing another version.
+The [changelog](../CHANGELOG.md), [contributor guide](../CONTRIBUTING.md), [security policy](../SECURITY.md) and [code of conduct](../CODE_OF_CONDUCT.md) accompany the first public preview. The repository includes issue forms, pull request guidance and automated checks. The [next priorities](#next-priorities) track remaining work after preview.16. Follow the [release controls](operations.md#ci-and-release-controls) before publishing another version.
 
 ## Definition of done for every change
 

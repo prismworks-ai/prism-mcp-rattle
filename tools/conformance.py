@@ -123,16 +123,73 @@ async def controls(binary):
         frames = [wire.decode(row) async for row in remote.exchange(wire.encode(log))]
         wire.require(len(frames) == 2 and frames[0]["method"] == "notifications/message"
                      and frames[1]["result"]["resultType"] == "complete")
-        first = request(name="test_input_required_result_elicitation", arguments={})
-        first["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"] = {"elicitation": {}}
-        challenge = (await one(remote, first))["result"]
-        retry = request(ident=2, **first["params"], requestState=challenge["requestState"],
-                        inputResponses={"user_name": {"action": "accept", "content": {"name": "Example"}}})
-        wire.require((await one(remote, retry))["result"]["resultType"] == "complete")
-        retry["id"] = 3
-        wire.require((await one(remote, retry))["error"]["code"] == -32602)
     wire.require(not profile.live and not profile.counts["busy"])
     return dict(pool.counts)
+
+
+async def retry_controls(binary):
+    """Count actual handler entries independently of the result discriminator."""
+    capabilities = {"elicitation": {}, "sampling": {}, "roots": {}}
+    name = "test_input_required_result_elicitation"
+    answer = {"action": "accept", "content": {"name": "Example"}}
+    accepted = {"user_name": answer, "extra": {"action": "accept", "content": {}}}
+    wrong = {"wrong_key": answer}
+
+    def call(ident, tool=name, **fields):
+        message = request(ident=ident, name=tool, arguments={}, **fields)
+        message["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"] = capabilities
+        return message
+
+    def challenge(reply, keys=("user_name",)):
+        result = reply["result"]
+        wire.require(result["resultType"] == "input_required" and set(result["inputRequests"]) == set(keys))
+        state = result["requestState"]
+        wire.require(isinstance(state, str) and state)
+        return state
+
+    async def deny(remote, message):
+        wire.require((await one(remote, message))["error"]["code"] == -32602)
+
+    rejected = conformance_pool(binary)
+    async with serve(rejected) as base:
+        remote = Remote(base)
+        # Both referee probes start with unsolicited input. Neither can enter.
+        orphan = challenge(await one(remote, call(1, inputResponses=accepted)))
+        other = challenge(await one(remote, call(2, inputResponses=wrong)))
+        wire.require(orphan != other)
+        await deny(remote, call(3, "test_simple_text", inputResponses=accepted))
+        await deny(remote, call(4, requestState=orphan + "x", inputResponses=accepted))
+        await deny(remote, call(5, requestState=orphan, inputResponses={"user_name": 1}))
+        await deny(remote, call(6, requestState=orphan, inputResponses=accepted))
+        await deny(remote, call(7, "test_simple_text", requestState=other, inputResponses=accepted))
+        await deny(remote, call(8, requestState=other, inputResponses=accepted))
+
+        # A missing answer cannot mask an explicit refusal in the same batch.
+        multi = "test_input_required_result_multiple_inputs"
+        state = challenge(await one(remote, call(9, multi)), ("user_name", "message", "folders"))
+        await deny(remote, call(10, multi, requestState=state, inputResponses={"user_name": {"action": "decline"}}))
+
+        # Five challenges maximum, even when the gate never advances.
+        state = challenge(await one(remote, call(11)))
+        for ident in range(12, 16):
+            fresh = challenge(await one(remote, call(ident, requestState=state)))
+            wire.require(fresh != state)
+            state = fresh
+        await deny(remote, call(16, requestState=state, inputResponses=wrong))
+    wire.require(not rejected.live and not rejected.counts["busy"] and not rejected.counts["entered"])
+
+    redeemed = conformance_pool(binary)
+    async with serve(redeemed) as base:
+        remote = Remote(base)
+        first = challenge(await one(remote, call(1)))
+        second = challenge(await one(remote, call(2, requestState=first, inputResponses=wrong)))
+        wire.require(first != second)
+        await deny(remote, call(3, requestState=first, inputResponses=accepted))
+        complete = await one(remote, call(4, requestState=second, inputResponses=accepted))
+        wire.require(complete["result"]["resultType"] == "complete" and not complete["result"].get("isError"))
+        await deny(remote, call(5, requestState=second, inputResponses=accepted))
+    wire.require(not redeemed.live and not redeemed.counts["busy"] and redeemed.counts["entered"] == 1)
+    return {"rejected_entries": rejected.counts["entered"], "redeemed_entries": redeemed.counts["entered"]}
 
 
 def healthy(result, scored):
@@ -162,6 +219,7 @@ async def main(runtime):
     binary, data = checked_runtime(runtime)
     scored, other = requirements()
     data.update(scored=scored, not_scored=other, cursor_control=await controls(binary))
+    data["retry_control"] = await retry_controls(binary)
     shared = data["shared"] = await run(binary, scored + other)
     separate = data["isolated"] = {}
     for name in scored:

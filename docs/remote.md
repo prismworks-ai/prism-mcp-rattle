@@ -10,7 +10,7 @@ Start from the [source package and matching extracted Linux runtime](preview.md)
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install --require-hashes -r tools/remote/requirements.txt
-runtime="../prism-mcp-rattle-0.1.0-preview.15-linux-amd64"
+runtime="../prism-mcp-rattle-0.1.0-preview.16-linux-amd64"
 python -I "$runtime/launch.py" --check
 python -m unittest tools.remote.test_remote
 python -m tools.remote "$runtime"

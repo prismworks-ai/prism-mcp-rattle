@@ -14,7 +14,7 @@ Start with the modern driver. Add only the profile your peer needs. The default 
 Verify and extract [both preview archives](preview.md) side by side. From the source directory use Python 3.11+ and [Linux amd64 Docker](setup.md) on macOS, Linux or inside WSL 2. Run the native examples and the two host test modules without installing optional packages.
 
 ```sh
-runtime="../prism-mcp-rattle-0.1.0-preview.15-linux-amd64"
+runtime="../prism-mcp-rattle-0.1.0-preview.16-linux-amd64"
 python3 -m unittest tools.compat.test_legacy tools.compat.test_tasks
 python3 -m tools.compat "$runtime"
 ```

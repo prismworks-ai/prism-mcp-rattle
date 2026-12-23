@@ -18,7 +18,7 @@ import peer_checks
 import stability
 import verify
 
-VERSION = "0.1.0-preview.15"
+VERSION = "0.1.0-preview.16"
 NAME = "prism-mcp-rattle-" + VERSION
 DEST = verify.ROOT / "build/preview" / VERSION
 SDK_LICENSE = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
