@@ -60,7 +60,7 @@ The table describes the driver contract. See [wire checks](#implemented-wire-che
 | Known tool, valid call envelope, invalid tool arguments | Complete result with `isError: true` and safe correction | 0 |
 | Handler reports a business failure | Complete result with `isError: true` | 1 for that attempt |
 | Unexpected internal failure | `-32603` with sanitized message when a response is possible | Record whether execution began |
-| HTTP mirror mismatch | HTTP 400 and `-32020` | 0 |
+| HTTP mirror mismatch or invalid [encoded value](remote.md#custom-header-values) | HTTP 400 and `-32020` | 0 |
 | Missing required client capability | `-32021` with `requiredCapabilities` | 0 before dispatch |
 | Unsupported modern version | `-32022` with `requested` and `supported` | 0 |
 | Host denies access | Use applicable HTTP authorization response or hide a non-visible tool as unknown. Document the host policy. | 0 |

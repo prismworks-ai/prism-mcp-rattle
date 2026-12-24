@@ -32,7 +32,7 @@ The ordinary [Rattle client tutorial](client.md) and proof checks run without No
 After installing the pinned peer dependencies, [verify and extract the Linux runtime](preview.md#verify-and-run-the-prebuilt-demo). From the source root, supply its trusted directory to the separate [interaction fixture](../tools/peer/interaction.mjs).
 
 ```sh
-node tools/peer/interaction.mjs /path/to/prism-mcp-rattle-0.1.0-preview.16-linux-amd64
+node tools/peer/interaction.mjs /path/to/prism-mcp-rattle-0.1.0-preview.23-linux-amd64
 ```
 
 This uses the official client with the packaged `--interactions` server. It checks three distinct tool request IDs, a synthetic form and URL acceptance, one handler entry, a narrowed filter and graceful closure. It never navigates to a URL. Never use these automatic decisions with a live server. This optional smoke test runs separately from `build/peer.json` and covers one direction.
@@ -40,6 +40,35 @@ This uses the official client with the packaged `--interactions` server. It chec
 ## HTTP peers
 
 Follow the [loopback walkthrough](remote.md#check-both-official-peers) to exercise interaction requests from the official client and progress cancellation on the official server. HTTP checks produce `build/remote-evidence.json` separately.
+
+## Tasks client interoperability
+
+Run `python -m tools.task_peer` to test the optional Python [TaskClient](compatibility.md#poll-a-task) against the official [TypeScript Tasks server extension](https://github.com/modelcontextprotocol/typescript-sdk/blob/main/docs/servers/tasks.md). This test needs Python 3.11+, Node.js 22+ and npm. It uses no Rattle executable or Docker. From the source root on macOS, Linux or WSL 2, run the following.
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install --require-hashes -r tools/remote/requirements.txt
+npm --prefix tools/peer ci --ignore-scripts --no-audit --no-fund
+python -m tools.task_peer
+```
+
+The [runner](../tools/task_peer.py) opens an ephemeral loopback HTTPS connection to a [Node fixture](../tools/peer/task-server.mjs). SDK 2.6.0 supplies `McpServer`, `TasksExtension` and `InMemoryTaskStore`. The fixture maps two short-lived test credentials to separate principals sharing one store. It checks revision, method and name headers. The TypeScript SDK handles creation, polling, input updates and cancellation. The Prism SQLite host is absent from this path.
+
+| Preview.23 check | Observed outcome |
+| --- | --- |
+| Per-request negotiation | Discovery advertises Tasks. Omitting the extension yields an ordinary result for an optional tool and `-32021` for a required one. |
+| Deferred completion | Declaring the extension on the same optional tool returns a handle. Polling retrieves the inline result. |
+| Access isolation | A second principal gets the same `-32602` error as an unknown ID on get, update and cancel. |
+| Partial answers and resume | A new client with the original identity sees only the second open question. Resubmitting a stale decline cannot reverse an accepted answer. |
+| Tool failure | `completed` carries `isError: true`. |
+| Protocol failure | `failed` carries the original JSON-RPC error. |
+| Local poll limit | Two reads exhaust the budget. The job remains `working`. |
+| Cancellation | A second cancellation succeeds. The server sees one abort and ignores a late completion. |
+
+All eight checks passed. The server observed five task creations and one completed two-form review. `build/task-client-peer.json` records checks, peer counters, source hashes and pins. It omits credentials, answers and task IDs. Treat it as a separate interoperability report. Neither the [core scores](conformance.md) nor the [44 optional server checks](conformance.md#optional-tasks) include these checks.
+
+The extension is experimental. This fixture uses synthetic form decisions and a single live server process. The separate [SQLite recovery drill](compatibility.md#recovery-and-expiry) exercises host restarts. This peer excludes task notifications, OAuth negotiation, distributed state and a native Rattle Tasks client. The client never connects to an arbitrary user-supplied server in this test.
 
 ## What the two connections check
 

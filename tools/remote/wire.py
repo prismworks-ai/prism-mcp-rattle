@@ -86,7 +86,12 @@ def unheader(value):
     require(len(value) <= 4096 and re.fullmatch(r"[\t\x20-\x7e]*", value))
     if sentinel(value):
         try:
-            return base64.b64decode(value[9:-2], validate=True).decode()
+            payload = value[9:-2]
+            raw = base64.b64decode(payload, validate=True)
+            # Strict decoding alone accepts surplus padding on Python 3.11.
+            # Require the canonical spelling, including zero unused pad bits.
+            require("=?base64?" + base64.b64encode(raw).decode("ascii") + "?=" == value)
+            return raw.decode("utf-8")
         except binascii.Error:
             raise ValueError("Invalid encoded header") from None
     return value

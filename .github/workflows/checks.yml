@@ -48,6 +48,10 @@ jobs:
           python3 -m venv .venv
           .venv/bin/python -m pip install --require-hashes -r tools/remote/requirements.txt
           .venv/bin/python -m unittest tools.remote.test_remote tools.test_conformance tools.referee.test_client
+      - name: Check the optional Tasks client against the TypeScript server
+        run: |
+          npm --prefix tools/peer ci --ignore-scripts --no-audit --no-fund
+          .venv/bin/python -m tools.task_peer
 
   verify:
     name: Checked Rattle build
@@ -83,4 +87,5 @@ jobs:
           python3 tools/stability.py --evidence
           npm --prefix tools/referee ci --ignore-scripts --no-audit --no-fund
           .venv/bin/python -m tools.conformance build/runtime/*-linux-amd64
+          .venv/bin/python -m tools.task_conformance build/runtime/*-linux-amd64
           .venv/bin/python -m tools.referee build/runtime/*-linux-amd64

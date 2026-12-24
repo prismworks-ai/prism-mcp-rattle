@@ -1,4 +1,4 @@
-# Prism MCP Rattle 0.1.0-preview.16
+# Prism MCP Rattle 0.1.0-preview.23
 
 The default server runs the modern stock profile with a 384 MiB container limit. To try the optional compatibility profiles, use the matching source package and follow docs/compatibility.md there. The optional `python3 -I launch.py --interactions` profile is for the source package’s `tools/peer/interaction.mjs` test only. Its synthetic host simulates external approval without contacting a browser or identity service.
 

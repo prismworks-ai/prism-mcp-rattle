@@ -4,9 +4,11 @@
 
 Build an [MCP](https://modelcontextprotocol.io/specification/2026-07-28) client or server in [Rattle](https://github.com/anthropics/rattle). Define a tool, check its inputs and inspect the rule that decides whether its handler can run.
 
-[Download preview.16](https://github.com/prismworks-ai/prism-mcp-rattle/releases/tag/v0.1.0-preview.16) · [Get started](docs/setup.md) · [Review coverage](docs/stability.md) · [Contribute](CONTRIBUTING.md) · [Apache-2.0](LICENSE)
+[Download preview.23](https://github.com/prismworks-ai/prism-mcp-rattle/releases/tag/v0.1.0-preview.23) · [Get started](docs/setup.md) · [Review coverage](docs/stability.md) · [Contribute](CONTRIBUTING.md) · [Apache-2.0](LICENSE)
 
-> **Research preview.** Use synthetic inputs in an isolated environment. On the frozen MCP 2026-07-28 [HTTP suite](docs/conformance.md), preview.16 passed **32 of 32 client scenarios** and **37 of 37 server scenarios**. These measurements cover synthetic fixtures with skipped checks and one [server warning](docs/conformance.md#input-retry-controls). See [the results and limitations](docs/stability.md#external-conformance-results). Rattle is an unmaintained research preview with known soundness gaps. This is an independent PrismWorks project.
+> **Research preview.** Use synthetic inputs in an isolated environment. On the frozen MCP 2026-07-28 [HTTP suite](docs/conformance.md), preview.23 passed **32 of 32 client scenarios** and **37 of 37 server scenarios**. These measurements cover synthetic fixtures with skipped checks and one [server warning](docs/conformance.md#input-retry-controls). See [the results and limitations](docs/stability.md#external-conformance-results). Rattle is an unmaintained research preview with known soundness gaps. This is an independent PrismWorks project.
+
+Preview.23 adds an opt-in [first-in, first-out Tasks scheduler](docs/compatibility.md#schedule-the-oldest-ready-task). New arrivals cannot pass older eligible work. The host measures queue delay and skips expired or cancelled jobs. [Verify and extract both archives](docs/preview.md#verify-and-run-the-prebuilt-demo) to run the protected scheduling, [overload](docs/compatibility.md#worker-limits-and-overload), [shutdown](docs/compatibility.md#cancellation-and-shutdown) and [recovery](docs/compatibility.md#recovery-and-expiry) drills. The [optional Tasks server](docs/conformance.md#optional-tasks) passed all 44 checks across nine scenarios. Tasks stays disabled on the core server.
 
 The [schema alignment guide](docs/schema/README.md#reference-differences) explains the 41 reviewed differences between the pinned TypeScript and JSON Schema references and how to export a derived schema for validation.
 
@@ -18,7 +20,7 @@ The SDK includes [typed tools](docs/catalog.md), [resources, prompts and complet
 
 ## Try the prebuilt example
 
-Download the two named archives and `SHA256SUMS` from the [release](https://github.com/prismworks-ai/prism-mcp-rattle/releases/tag/v0.1.0-preview.16). [Verify the checksums](docs/preview.md#verify-and-run-the-prebuilt-demo) and extract the Linux amd64 archive. Run the following in the extracted runtime directory with Python 3.10+ and Docker.
+Download the two named archives and `SHA256SUMS` from the [release](https://github.com/prismworks-ai/prism-mcp-rattle/releases/tag/v0.1.0-preview.23). [Verify the checksums](docs/preview.md#verify-and-run-the-prebuilt-demo) and extract the Linux amd64 archive. Run the following in the extracted runtime directory with Python 3.10+ and Docker.
 
 ```sh
 python3 -I launch.py --check

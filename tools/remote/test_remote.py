@@ -9,7 +9,7 @@ from aiohttp import web
 from . import wire
 from .auth import Login, PRM, session
 from .client import HTTPFailure, Remote
-from .fixture import CLIENT, MIRROR, initial, issuer, request
+from .fixture import CLIENT, MIRROR, conformance_host, initial, issuer, request
 from .server import serve
 from .workers import Pool
 
@@ -52,6 +52,18 @@ class Frames(unittest.TestCase):
         self.assertEqual([x["name"] for x in msg["result"]["tools"]], ["ok"])
         self.assertNotIn("x-mcp-header", msg["result"]["tools"][0]["inputSchema"]["properties"]["sku"])
         self.assertIn("mcp-param-region", wire.headers(request(name="ok"), remote.plans))
+
+    def test_custom_header_sentinel(self):
+        for encoded, decoded in (("=?base64?SGVsbG8=?=", "Hello"), ("=?base64?QUJD?=", "ABC"),
+                                 ("SGVsbG8=", "SGVsbG8="), ("=?base64?SGVsbG8=", "=?base64?SGVsbG8="),
+                                 ("=?BASE64?QUJD?=", "=?BASE64?QUJD?=")):
+            self.assertEqual(wire.unheader(encoded), decoded)
+        self.assertEqual(wire.unheader("=?base64??="), "")
+        with self.assertRaises(ValueError):
+            wire.unheader("=?base64?=")
+        for payload in ("SGVsbG8", "SGVs!!!bG8=", "QUJD=", "QUJD====", "SGVsbG9=", "/w=="):
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                wire.unheader("=?base64?" + payload + "?=")
 
     def test_nested_mirrors(self):
         schema = {"type": "object", "properties": {"nested": {"properties": {
@@ -117,6 +129,22 @@ class Boundary(unittest.IsolatedAsyncioTestCase):
                         frame = await reply.json()
                         self.assertEqual(frame["id"], "007")
                         self.assertEqual(frame["error"]["code"], -32602)
+        self.assertEqual(pool.counts["started"], 0)
+
+    async def test_custom_header_rejected_before_dispatch(self):
+        pool = Pool(lambda _: self.fail("unexpected worker"))
+        async with conformance_host(pool) as base, session() as http:
+            msg = request(ident="007", name="test_custom_headers", arguments={"region": "ABC"})
+            for value in (None, "other", "=?base64?QUJD=?=", "=?base64?QUJD====?=", "=?base64?QU!JD?="):
+                with self.subTest(value=value):
+                    fields = initial(msg)
+                    if value is not None:
+                        fields["Mcp-Param-Region"] = value
+                    async with http.post(base + "/mcp", headers=fields, data=wire.encode(msg)) as reply:
+                        self.assertEqual(reply.status, 400)
+                        frame = await reply.json()
+                        self.assertEqual(frame["id"], "007")
+                        self.assertEqual(frame["error"]["code"], -32020)
         self.assertEqual(pool.counts["started"], 0)
 
     async def test_http_gate(self):

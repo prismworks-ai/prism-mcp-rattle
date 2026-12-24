@@ -4,7 +4,7 @@ import secrets
 import sqlite3
 import time
 from contextlib import contextmanager, closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -26,6 +26,16 @@ class Claim:
     generation: int
     operation: dict
     approved: bool
+    wait_ms: int = 0
+
+
+@dataclass(frozen=True)
+class RecoveryEntry:
+    """One observed generation. Contains no tool arguments, answers or results."""
+    task_id: str = field(repr=False)
+    stage: str
+    generation: int
+    expires_ms: int
 
 
 def stamp(ms):
@@ -39,6 +49,28 @@ def bounded(data):
     return raw
 
 
+def install_queue(con):
+    """Persist eligibility order without changing the v1 task row format."""
+    con.execute("""CREATE TABLE IF NOT EXISTS prism_ready_v1(
+        ticket INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, generation INTEGER NOT NULL)""")
+    # Keep queue membership in the task transaction, including writes made by
+    # older hosts. Re-entering queued after approval always receives a new place.
+    con.execute("""CREATE TRIGGER IF NOT EXISTS prism_ready_create AFTER INSERT ON prism_tasks_v1
+        WHEN NEW.stage='queued' BEGIN
+        INSERT INTO prism_ready_v1(id,generation) VALUES(NEW.id,NEW.generation);
+        END""")
+    con.execute("""CREATE TRIGGER IF NOT EXISTS prism_ready_change AFTER UPDATE OF stage,generation ON prism_tasks_v1
+        BEGIN
+        DELETE FROM prism_ready_v1 WHERE id=OLD.id;
+        INSERT INTO prism_ready_v1(id,generation) SELECT NEW.id,NEW.generation WHERE NEW.stage='queued';
+        END""")
+    con.execute("""CREATE TRIGGER IF NOT EXISTS prism_ready_expire AFTER DELETE ON prism_tasks_v1
+        BEGIN DELETE FROM prism_ready_v1 WHERE id=OLD.id; END""")
+    # Pre-ticket stores only record wall times. Preserve existing tickets on reopen.
+    con.execute("""INSERT OR IGNORE INTO prism_ready_v1(id,generation)
+        SELECT id,generation FROM prism_tasks_v1 WHERE stage='queued' ORDER BY updated,rowid""")
+
+
 class Store:
     def __init__(self, path, *, now=lambda: time.time_ns() // 1_000_000, capacity=128):
         self.path, self.now = Path(path).absolute(), now
@@ -50,11 +82,8 @@ class Store:
             pass
         stat = self.path.stat()
         require(self.path.is_file() and stat.st_nlink == 1 and not stat.st_mode & 0o077)
-        with self.transaction(initial=True) as con:
-            con.execute("""CREATE TABLE IF NOT EXISTS prism_tasks_v1(
-                id TEXT PRIMARY KEY, owner TEXT NOT NULL, created INTEGER NOT NULL,
-                expires INTEGER NOT NULL, updated INTEGER NOT NULL, generation INTEGER NOT NULL,
-                stage TEXT NOT NULL, operation BLOB, payload BLOB, approved INTEGER NOT NULL)""")
+        with self.transaction(initial=True):
+            pass  # Create the table and expire old rows before returning the store.
 
     @contextmanager
     def transaction(self, *, initial=False):
@@ -62,8 +91,13 @@ class Store:
             con.row_factory = sqlite3.Row
             con.execute("PRAGMA synchronous=FULL")
             con.execute("BEGIN IMMEDIATE")
-            if not initial:
-                con.execute("DELETE FROM prism_tasks_v1 WHERE expires<=?", (self.now(),))
+            if initial:
+                con.execute("""CREATE TABLE IF NOT EXISTS prism_tasks_v1(
+                    id TEXT PRIMARY KEY, owner TEXT NOT NULL, created INTEGER NOT NULL,
+                    expires INTEGER NOT NULL, updated INTEGER NOT NULL, generation INTEGER NOT NULL,
+                    stage TEXT NOT NULL, operation BLOB, payload BLOB, approved INTEGER NOT NULL)""")
+                install_queue(con)
+            con.execute("DELETE FROM prism_tasks_v1 WHERE expires<=?", (self.now(),))
             try:
                 yield con
             except Missing:
@@ -119,20 +153,41 @@ class Store:
         with self.transaction() as con:
             return self.describe(self.row(con, owner, key))
 
-    def pending(self, owner):
-        """For trusted recovery only. No public tasks/list method."""
+    def recovery(self, owner):
+        """Trusted host snapshot only. Never expose this as a wire method."""
         with self.transaction() as con:
-            return [(row["id"], row["stage"], row["generation"]) for row in con.execute(
-                "SELECT id,stage,generation FROM prism_tasks_v1 WHERE owner=? AND stage IN ('queued','running')",
-                (owner,))]
+            return tuple(RecoveryEntry(*row) for row in con.execute(
+                """SELECT id,stage,generation,expires FROM prism_tasks_v1
+                   WHERE owner=? AND expires>? ORDER BY created,id""", (owner, self.now())))
 
-    def claim(self, owner, key):
+    def pending(self, owner):
+        """Preserve the original queued/running view for existing schedulers."""
+        return [(e.task_id, e.stage, e.generation) for e in self.recovery(owner)
+                if e.stage in ("queued", "running")]
+
+    def claim(self, owner, key, *, generation=None):
+        if generation is not None:
+            require(type(generation) is int and generation >= 0)
         with self.transaction() as con:
             row = self.row(con, owner, key)
-            if row["stage"] != "queued":
+            if row["stage"] != "queued" or (generation is not None and row["generation"] != generation):
                 raise Conflict
-            self.change(con, row, "running", approved=row["approved"])
-            return Claim(owner, key, row["generation"] + 1, decode(row["operation"]), bool(row["approved"]))
+            return self._claim(con, row)
+
+    def claim_next(self, owner):
+        """Select and claim the oldest live, eligible generation under one write lock."""
+        with self.transaction() as con:
+            row = con.execute("""SELECT t.* FROM prism_ready_v1 q
+                JOIN prism_tasks_v1 t ON t.id=q.id AND t.generation=q.generation
+                WHERE t.owner=? AND t.stage='queued' AND t.expires>?
+                ORDER BY q.ticket LIMIT 1""", (owner, self.now())).fetchone()
+            return self._claim(con, row) if row is not None else None
+
+    def _claim(self, con, row):
+        wait = max(0, self.now() - row["updated"])
+        self.change(con, row, "running", approved=row["approved"])
+        return Claim(row["owner"], row["id"], row["generation"] + 1,
+                     decode(row["operation"]), bool(row["approved"]), wait)
 
     def active(self, claim):
         try:
@@ -158,12 +213,20 @@ class Store:
         require(isinstance(error, dict) and type(error.get("code")) is int and isinstance(error.get("message"), str))
         self._transition(claim, "failed", error)
 
-    def confirm(self, claim, message):
+    def confirm(self, claim, message, *, count=1):
         require(not claim.approved and isinstance(message, str) and 0 < len(message) <= 1024)
-        schema = {"type": "object", "properties": {"confirm": {"type": "boolean"}}, "required": ["confirm"]}
-        question = {"method": "elicitation/create", "params": {"mode": "form", "message": message,
-                                                              "requestedSchema": schema}}
-        self._transition(claim, "input_required", {secrets.token_urlsafe(24): question})
+        require(type(count) is int and 1 <= count <= 8)
+        fields = {"confirm": {"type": "boolean"}}
+        if count > 1:
+            fields["name"] = {"type": "string"}
+        schema = {"type": "object", "properties": fields, "required": ["confirm"]}
+        questions = {}
+        for index in range(count):
+            prompt = message if count == 1 else f"{message} ({index + 1}/{count})"
+            questions[secrets.token_urlsafe(24)] = {
+                "method": "elicitation/create",
+                "params": {"mode": "form", "message": prompt, "requestedSchema": schema}}
+        self._transition(claim, "input_required", questions)
 
     def update(self, owner, key, answers):
         require(isinstance(answers, dict) and 1 <= len(answers) <= 8)
@@ -171,19 +234,31 @@ class Store:
             row = self.row(con, owner, key)
             if row["stage"] != "input_required":
                 return
-            field, = decode(row["payload"])
-            if field not in answers:
+            pending = decode(row["payload"])
+            known = pending.keys() & answers.keys()
+            if not known:
                 return
-            answer = answers[field]
-            require(isinstance(answer, dict))
-            if answer.get("action") in ("decline", "cancel") and set(answer) == {"action"}:
+            # Validate the entire batch before committing. A replay of an
+            # answered key cannot approve or veto another pending request.
+            approved = True
+            for field in known:
+                schema = pending.pop(field)["params"]["requestedSchema"]
+                answer = answers[field]
+                require(isinstance(answer, dict))
+                if answer.get("action") in ("decline", "cancel") and set(answer) == {"action"}:
+                    approved = False
+                    continue
+                content = answer.get("content")
+                require(answer.get("action") == "accept" and set(answer) == {"action", "content"}
+                        and isinstance(content, dict) and content.keys() <= schema["properties"].keys()
+                        and type(content.get("confirm")) is bool and isinstance(content.get("name", ""), str))
+                approved &= content["confirm"]
+            if not approved:
                 self.change(con, row, "cancelled")
-                return
-            content = answer.get("content")
-            require(answer.get("action") == "accept" and set(answer) == {"action", "content"}
-                    and isinstance(content, dict) and set(content) == {"confirm"}
-                    and type(content["confirm"]) is bool)
-            self.change(con, row, "queued" if content["confirm"] else "cancelled", approved=content["confirm"])
+            elif pending:
+                self.change(con, row, "input_required", pending)
+            else:
+                self.change(con, row, "queued", approved=True)
 
     def cancel(self, owner, key):
         with self.transaction() as con:
@@ -193,7 +268,7 @@ class Store:
 
     def reconcile(self, owner, key, generation, *, result=None, error=None):
         """Only after independently establishing disposition. Never retry a running claim."""
-        require((result is None) != (error is None))
+        require(type(generation) is int and generation > 0 and (result is None) != (error is None))
         claim = Claim(owner, key, generation, {}, False)
         if error is not None:
             self.fail(claim, error)

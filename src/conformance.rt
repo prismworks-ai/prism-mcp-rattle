@@ -14,8 +14,39 @@ const TOOLS: &[&str] = &[
     "test_input_required_result_list_roots", "test_input_required_result_request_state",
     "test_input_required_result_multiple_inputs", "test_input_required_result_multi_round",
     "test_input_required_result_tampered_state", "test_input_required_result_capabilities",
+    "json_schema_2020_12_tool", "test_custom_headers",
 ];
 const EMPTY: &str = r#"{"type":"object","properties":{},"additionalProperties":false}"#;
+// Register the actual contract so listing and invocation exercise the same plan.
+const CONTACT: &str = r##"{
+    "$schema":"https://json-schema.org/draft/2020-12/schema",
+    "type":"object",
+    "$defs":{"address":{"$anchor":"addressDef","type":"object",
+        "properties":{"street":{"type":"string"},"city":{"type":"string"}}}},
+    "properties":{
+        "name":{"type":"string"},
+        "address":{"$ref":"#/$defs/address"},
+        "contactMethod":{"type":"string","enum":["phone","email"]},
+        "phone":{"type":"string"},
+        "email":{"type":"string"}
+    },
+    "allOf":[{"anyOf":[{"required":["phone"]},{"required":["email"]}]}],
+    "if":{"properties":{"contactMethod":{"const":"phone"}},"required":["contactMethod"]},
+    "then":{"required":["phone"]},
+    "else":{"required":["email"]},
+    "additionalProperties":false
+}"##;
+// The HTTP adapter adds the mirror annotation after checking this local shape.
+const REGION: &str = r#"{"type":"object","properties":{"region":{"type":"string"}},"required":["region"],"additionalProperties":false}"#;
+
+fn input_schema(name: &str) -> &'static str {
+    match name {
+        "json_schema_2020_12_tool" => CONTACT,
+        "test_custom_headers" => REGION,
+        _ => EMPTY,
+    }
+}
+
 const TEXT: &str = "test://static-text";
 const BINARY: &str = "test://static-binary";
 const EXAMPLE: &str = "test://example-resource";
@@ -31,7 +62,9 @@ fn principal(ctx: &Context) -> bool {
 fn grant(call: &Candidate<'_>) -> Option<u64> {
     let key = call.key.checked_sub(1)? as usize;
     (principal(call.context) && call.epoch == 1 && TOOLS.get(key) == Some(&call.name)
-        && call.policy == "fixture.run" && call.input.is_empty()).then_some(call.context.deadline)
+        && call.policy == "fixture.run"
+        && (call.input.is_empty() || matches!(call.name, "json_schema_2020_12_tool" | "test_custom_headers")))
+        .then_some(call.context.deadline)
 }
 
 fn success(ctx: &Context, _: &Record) -> Result<Record, ()> {
@@ -150,7 +183,7 @@ fn gate(ctx: &Context, method: &str, original: &str) -> Step {
 
 pub(super) fn run() {
     let tools = TOOLS.iter().enumerate().map(|(i, name)| Tool {
-        key: i as u64 + 1, name, policy: "fixture.run", input: EMPTY, output: EMPTY,
+        key: i as u64 + 1, name, policy: "fixture.run", input: input_schema(name), output: EMPTY,
         handler: if *name == "test_error_handling" { failure } else { success },
     }).collect();
     let catalog = catalog::freeze(1, tools, grant).unwrap();
@@ -165,12 +198,61 @@ pub(super) fn run() {
     let config = Server {
         name: "prism-conformance", version: "1", timeout_ms: 30000, tenant: 5, subject: 42,
         visible: |ctx, name| (principal(ctx) && TOOLS.contains(&name)).then_some(View {
-            description: "Synthetic MCP conformance fixture.", correction: "Expected an empty object.",
+            description: "Synthetic MCP conformance fixture.",
+            correction: "Check arguments against the advertised input schema.",
         }),
     };
     let mut driver = Driver::with_service(Some(&catalog), config, &service).unwrap()
         .with_content(render).unwrap().with_interactions(gate).unwrap()
         .with_deprecated(true, true, true).unwrap();
     driver.stdio_options(true, true);
+    if driver.serve_stdio().is_err() { std::process::exit(1); }
+}
+
+// Separate tool catalog for the protected Tasks harness. Scheduling and input
+// collection live at the edge. Workers only receive validated tool arguments.
+const JOBS: &[&str] = &["greet", "slow_compute", "failing_job", "protocol_error_job",
+                         "confirm_delete", "multi_input", "test_tool_with_task"];
+const PERSON: &str = r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}"#;
+
+fn job_grant(call: &Candidate<'_>) -> Option<u64> {
+    let key = call.key.checked_sub(1)? as usize;
+    // A denied permit exercises a protocol error without crashing a worker.
+    (principal(call.context) && call.epoch == 1 && JOBS.get(key) == Some(&call.name)
+        && call.policy == "fixture.job"
+        // Only the protected host can collect input and enqueue the greeting.
+        && !matches!(call.name, "protocol_error_job" | "test_tool_with_task"))
+        .then_some(call.context.deadline)
+}
+
+fn greet(_: &Context, input: &Record) -> Result<Record, ()> { Ok(input.clone()) }
+
+fn job_content(name: &str, record: &Record) -> Result<Vec<Block>, ()> {
+    if name != "greet" { return render(name, record); }
+    let [(_, Scalar::Text(person))] = record.as_slice() else { return Err(()); };
+    Ok(vec![block(Content::Text(format!("Hello, {}!", person)))])
+}
+
+pub(super) fn tasks() {
+    let tools = JOBS.iter().enumerate().map(|(i, name)| Tool {
+        key: i as u64 + 1, name, policy: "fixture.job",
+        input: match *name {
+            "greet" => PERSON,
+            "slow_compute" => r#"{"type":"object","properties":{"seconds":{"type":"integer","minimum":0,"maximum":60},"label":{"type":"string"}},"required":["seconds","label"],"additionalProperties":false}"#,
+            "confirm_delete" => r#"{"type":"object","properties":{"filename":{"type":"string"}},"required":["filename"],"additionalProperties":false}"#,
+            _ => EMPTY,
+        },
+        output: if matches!(*name, "greet" | "test_tool_with_task") { PERSON } else { EMPTY },
+        handler: match *name { "greet" => greet, "failing_job" => failure, _ => success },
+    }).collect();
+    let catalog = catalog::freeze(1, tools, job_grant).unwrap();
+    let config = Server {
+        name: "prism-task-peer", version: "1", timeout_ms: 30000, tenant: 5, subject: 42,
+        visible: |ctx, name| (principal(ctx) && JOBS.contains(&name)).then_some(View {
+            description: "Synthetic task fixture with no side effects.",
+            correction: "Check arguments against the advertised input schema.",
+        }),
+    };
+    let mut driver = Driver::new(&catalog, config).unwrap().with_content(job_content).unwrap();
     if driver.serve_stdio().is_err() { std::process::exit(1); }
 }

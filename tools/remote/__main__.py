@@ -12,7 +12,7 @@ from pathlib import Path
 from tools import launch
 from .auth import Login
 from .client import HTTPFailure, Remote
-from .fixture import CLIENT, MIRROR, issuer, one, request
+from .fixture import CLIENT, MIRROR, conformance_host, issuer, one, request
 from .server import serve
 from .wire import require
 from .workers import Pool, Replicas, Worker, conformance_pool
@@ -119,7 +119,8 @@ async def run(args):
 
     if args.serve or args.serve_conformance:
         pool = conformance_pool(binary) if args.serve_conformance else make("--stdio-peer")
-        async with serve(pool, port=args.port) as base:
+        host = conformance_host if args.serve_conformance else serve
+        async with host(pool, port=args.port) as base:
             print(base + "/mcp", flush=True)
             await asyncio.Event().wait()
         return

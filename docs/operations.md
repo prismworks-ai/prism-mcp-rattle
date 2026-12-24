@@ -44,6 +44,10 @@ Follow the dated [authorization specification](https://modelcontextprotocol.io/s
 
 ## Resource budgets and observations
 
+For the [FIFO scheduler](compatibility.md#schedule-the-oldest-ready-task), watch the claim count, maximum queue wait and worker errors alongside queued and expired work. A low average among claimed jobs can hide jobs that expired before admission.
+
+The optional [Tasks worker limit](compatibility.md#worker-limits-and-overload) is separate from ordinary HTTP worker capacity. Account for both when sizing a host. Watch reserved slots, queued work, expired tasks, cleanup errors and admission refusals. Check that polling and cancellation still work under load. Never use task handles as metric labels.
+
 The stdio driver runs one handler at a time, accepts eight outstanding calls and bounds the input event channel to eight messages. A dedicated writer flushes in order. The pump fails the connection on 16 outstanding output frames plus another write, more than 4 MiB of payload or a two-second stall. A blocked OS write may outlive driver shutdown. Retain the process watchdog for blocked I/O and uncooperative host code. See [interaction limits](interactions.md). The larger limits below are planning hypotheses. They are neither MCP requirements nor measured capacity.
 
 | Control | Starting value | Exercise |
@@ -66,7 +70,7 @@ See the [bounded load and rollback drill](stability.md#reproduce-the-review) for
 
 ## CI and release controls
 
-The [SDK checks workflow](https://github.com/prismworks-ai/prism-mcp-rattle/actions/workflows/checks.yml) runs tooling, protocol inventory, optional host tests and a checked build on pull requests and pushes to main. It uses a read-only token. It cannot publish a release. Maintainers run [packaging and verification](preview.md) against a clean revision and review evidence before tagging a pre-release. The table below describes the wider qualification goals.
+The [SDK checks workflow](https://github.com/prismworks-ai/prism-mcp-rattle/actions/workflows/checks.yml) runs tooling, protocol inventory, optional host tests and a checked build on pull requests and pushes to main. The [Tasks client peer](peer.md#tasks-client-interoperability) runs in the regular checks job. Manual dispatch also runs the [optional Tasks server suite](conformance.md#optional-tasks) against the matching runtime. Review this report separately from the core client and server results. The workflow uses a read-only token. It cannot publish a release. Maintainers run [packaging and verification](preview.md) against a clean revision and review evidence before tagging a pre-release. The table below describes the wider qualification goals.
 
 | Lane | Required output |
 | --- | --- |
@@ -78,6 +82,8 @@ The [SDK checks workflow](https://github.com/prismworks-ai/prism-mcp-rattle/acti
 Use isolated CI for untrusted contributions. No publishing credentials in build jobs. Gate each profile independently. Use separate SDK, protocol, proof and extension versions. Mark breaking changes during preview in migration notes. After stabilization apply semantic versioning to the public API. Never silently broaden the scope of an existing proof.
 
 ## Rollout and recovery
+
+For deferred calls, stop external scheduling and wait for [Tasks shutdown](compatibility.md#cancellation-and-shutdown). If shutdown times out, keep the original database available and check for surviving workers. Follow the [Tasks recovery procedure](compatibility.md#recovery-and-expiry) before enabling scheduling on the replacement host. Preserve the owner binding and the original database. An interrupted running claim needs evidence of the operation's outcome. Keep it out of the queue.
 
 Start with one synthetic caller and one replica, compare to the previous report, then increase controlled traffic. Pin previous binaries, config, catalog and store format. Prefer additive data changes. Drain or expire incompatible continuations before a schema switch. Test rollback with open requests and old cursors.
 
