@@ -13,6 +13,7 @@ import trustme
 
 from . import wire
 from .auth import Policy, SCOPE, session
+from .server import serve
 from .wire import require
 
 CLIENT = "prism-fixture"
@@ -95,6 +96,23 @@ async def issuer():
         yield example
     finally:
         await runner.cleanup()
+
+
+# Only the synthetic conformance profile advertises this mirror. The edge
+# checks the local schema against the Rattle registration on tools/list.
+CONFORMANCE_SCHEMAS = {
+    "test_custom_headers": {
+        "type": "object",
+        "properties": {"region": {"type": "string", "x-mcp-header": "Region"}},
+        "required": ["region"],
+        "additionalProperties": False,
+    },
+}
+
+
+def conformance_host(pool, *, port=0):
+    """Use the same annotated catalog for the runner and manual diagnostics."""
+    return serve(pool, port=port, schemas=CONFORMANCE_SCHEMAS)
 
 
 MIRROR = {"type": "object", "properties": {"sku": {"type": "string", "minLength": 1,

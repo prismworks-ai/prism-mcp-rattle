@@ -198,23 +198,37 @@ class Edge:
 @asynccontextmanager
 async def serve(pool, *, port=0, tls=None, policy=None, schemas=None, tasks=None):
     """Bind the literal loopback address. Enable TLS and authentication together."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", port))
+        async with _serve_bound(pool, sock, tls=tls, policy=policy, schemas=schemas, tasks=tasks) as base:
+            yield base
+
+
+@asynccontextmanager
+async def _serve_bound(pool, sock, *, tls, policy, schemas=None, tasks=None):
+    """A supervisor can hold the same loopback endpoint across worker restarts."""
+    wire.require(sock.family == socket.AF_INET and sock.getsockname()[0] == "127.0.0.1")
     wire.require((tls is None) == (policy is None))
     if tls is not None:
         wire.require(isinstance(tls, ssl.SSLContext) and tls.protocol == ssl.PROTOCOL_TLS_SERVER)
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", port))
-        base = ("https" if tls else "http") + f"://127.0.0.1:{sock.getsockname()[1]}"
-        edge = Edge(base, pool, policy, schemas, tasks)
-        pool.bind()
-        app = web.Application(client_max_size=wire.LIMIT)
-        app.router.add_route("*", "/{path:.*}", edge.dispatch)
-        runner = web.AppRunner(app, access_log=None, handler_cancellation=True, auto_decompress=False,
-                               shutdown_timeout=2, keepalive_timeout=5, max_headers=64)
-        await runner.setup()
+    base = ("https" if tls else "http") + f"://127.0.0.1:{sock.getsockname()[1]}"
+    edge = Edge(base, pool, policy, schemas, tasks)
+    pool.bind()
+    app = web.Application(client_max_size=wire.LIMIT)
+    app.router.add_route("*", "/{path:.*}", edge.dispatch)
+    runner = web.AppRunner(app, access_log=None, handler_cancellation=True, auto_decompress=False,
+                           shutdown_timeout=2, keepalive_timeout=5, max_headers=64)
+    await runner.setup()
+    try:
+        await web.SockSite(runner, sock, ssl_context=tls).start()
+        yield base
+    finally:
+        pool.draining = True
         try:
-            await web.SockSite(runner, sock, ssl_context=tls).start()
-            yield base
+            if tasks is not None:
+                await tasks.shutdown()
         finally:
-            pool.draining = True
-            await runner.cleanup()
-            await pool.close()
+            try:
+                await runner.cleanup()
+            finally:
+                await pool.close()

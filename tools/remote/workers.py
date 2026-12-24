@@ -8,8 +8,8 @@ from tools import launch
 from .wire import LIMIT, decode, encode, line, require
 
 MODES = ("--check-add", "--check-meta", "--check-offline", "--check-headers", "--check-custom",
-         "--check-invalid", "--check-rounds", "--check-auth", "--stdio-conformance", "--stdio-extensions", "--stdio-deprecated", "--stdio", "--stdio-peer",
-         "--stdio-interactions", "--stdio-wait", "--client", "--client-interactions", "--client-cancel", "--client-peer-discovery-first")
+         "--check-invalid", "--check-rounds", "--check-auth", "--stdio-conformance", "--stdio-task-peer", "--stdio-extensions", "--stdio-deprecated", "--stdio", "--stdio-peer",
+         "--stdio-interactions", "--stdio-test", "--stdio-wait", "--client", "--client-interactions", "--client-cancel", "--client-peer-discovery-first")
 
 
 class Worker:

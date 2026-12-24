@@ -109,11 +109,17 @@ def optional(source, digest, remote, compat):
         check(report["executable_sha256"] == digest and report["inputs"] ==
               {p: preview.sha(source[p]) for p in names}, "Stale optional inputs or executable")
     check(compat["pins"] == json.loads(source["tools/compat/pins.json"]) and
-          compat["unit_tests"] == {"legacy": 4, "tasks": 8} and compat["live"] == [
+          compat.get("recovery") == {"handler_entries_by_host": [0, 0, 1, 0, 1, 0], "reclaimed_slots": 4} and
+          compat.get("cancellation") == {"entries": [0, 1, 1, 1], "stopped": [0, 1, 0, 1], "reaped": 4} and
+          compat.get("overload") == {"peak": 2, "deferred": 3, "store_error": -32000,
+                                     "entries": [0, 1, 1, 1], "reaped": 4} and
+          compat.get("fairness") == {"claims": 10, "total_wait_ms": 90180, "max_wait_ms": 30020,
+                                     "worker_errors": 0, "arrivals": 5, "reaped": 10} and
+          compat["unit_tests"] == {"legacy": 4, "tasks": 54} and compat["live"] == [
               "labels revision 1", "disabled paths", "roots, sampling and logging",
               "protected tasks with SQLite", "official legacy client", "official legacy server"],
           "Incomplete compatibility suite")
-    check(remote["profile"] == "synthetic loopback" and remote["boundary_tests"] == 12 and
+    check(remote["profile"] == "synthetic loopback" and remote["boundary_tests"] == 14 and
           remote["revision"] == json.loads(source["docs/schema/pin.json"])["revision"] and
           remote["typescript"] == compat["pins"]["typescript"] == peer_checks.VERSION and
           remote["checks"] == [

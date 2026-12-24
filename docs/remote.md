@@ -10,7 +10,7 @@ Start from the [source package and matching extracted Linux runtime](preview.md)
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install --require-hashes -r tools/remote/requirements.txt
-runtime="../prism-mcp-rattle-0.1.0-preview.16-linux-amd64"
+runtime="../prism-mcp-rattle-0.1.0-preview.23-linux-amd64"
 python -I "$runtime/launch.py" --check
 python -m unittest tools.remote.test_remote
 python -m tools.remote "$runtime"
@@ -77,9 +77,15 @@ Use `Driver::serve_stdio` in the Rattle server and `Client::stdio` in the client
 3. [Mirrors](../tools/remote/wire.py) derive from the request body. For annotated tools supply `schemas` keyed by tool name at setup. Match the exact input schema and member order of the Rattle registration with only `x-mcp-header` added. The edge checks this on listing. Direct callers must preload matching schemas or list first. A discovered client excludes malformed annotations, consumes valid annotations and passes the validation schema to Rattle. Nested static property paths, strings, safe integers, booleans, absent values, nulls and UTF-8 Base64 sentinels are covered. Never mirror secrets. Headers can appear in intermediary logs.
 4. Only the JSON message reaches the worker. After parsing, the host flattens physical line breaks and preserves number tokens. An HTTP bearer token is never copied to MCP metadata. A progress notification, requested log message or subscription acknowledgement selects SSE. The final JSON-RPC response ends the stream. Disconnect requests cooperative cancellation. Reconcile any uncertain effects before issuing new work.
 
+## Custom header values
+
+Use [MCP Streamable HTTP value encoding](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http#value-encoding). For example, `Hello` in the body matches `Mcp-Param-Region: =?base64?SGVsbG8=?=`. The marker is case-sensitive. A prefix without a closing `?=` is literal text and must match the body as written. Values with a complete wrapper must decode to UTF-8. This adapter requires canonical Base64, including correct padding and zero unused bits, across supported Python versions. Missing, mismatched and malformed mirrors return HTTP 400 with `-32020` before any worker starts. Keep mirrored fields free of secrets.
+
 See the [external conformance results](stability.md#external-conformance-results) before relying on this profile. Use `--serve-conformance` only for the [dedicated synthetic suite](conformance.md). The default `--serve` continues to expose the paged stock catalog. The [client suite](conformance.md#run-the-client-scenarios) adds a separate synthetic HTTP authorization host for the referee. Its automatic consent and plain HTTP exchanges are restricted to test fixtures.
 
 ## Identity and failure recovery
+
+The optional [FIFO scheduler](compatibility.md#schedule-the-oldest-ready-task) selects work for a single owner. The ordinary pool and [deferred workers](compatibility.md#worker-limits-and-overload) have independent limits. With both defaults, a host can run four ordinary and four deferred workers. When `serve` owns a [Tasks host](compatibility.md#cancellation-and-shutdown), exiting the context stops deferred work as well as the ordinary worker pool. Explicit `tasks/cancel` records a client decision. HTTP disconnect and host shutdown leave the durable outcome to the store.
 
 The [protected profile](../tools/remote/auth.py) pins one loopback issuer, one resource, one public client, one subject and `stock.read`. It uses resource-specific protected-resource metadata, authorization-server metadata with OpenID fallback on 404, a registered HTTPS callback, Authlib S256 PKCE, single-use state, issuer echo and a resource indicator. Discovery accepts the configured endpoint paths only. PyJWT verifies RS256 access tokens with a pinned public key, token type, issuer, exact audience, lifetime, subject, client and scope checks. No dynamic registration, refresh, automatic key rotation, revocation feed, external issuer or multi-tenant routing is included. Replace connections and pools when changing credentials or policy.
 

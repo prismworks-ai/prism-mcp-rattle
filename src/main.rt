@@ -121,6 +121,7 @@ fn main() {
         Some(mode @ ("--check-add" | "--check-meta" | "--check-offline" | "--check-headers" |
                      "--check-custom" | "--check-invalid" | "--check-rounds" | "--check-auth")) =>
             return conformance_client::run(mode),
+        Some("--stdio-task-peer") => return conformance::tasks(),
         Some("--stdio-conformance") => return conformance::run(),
         Some("--stdio-extensions") => return extension_tests::serve(false),
         Some("--stdio-deprecated") => return extension_tests::serve(true),

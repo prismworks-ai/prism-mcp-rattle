@@ -11,7 +11,7 @@ from pathlib import Path
 from tools import launch
 from .remote import wire
 from .remote.client import Remote
-from .remote.fixture import one, request
+from .remote.fixture import conformance_host, one, request
 from .remote.server import serve
 from .remote.workers import Pool, Worker, conformance_pool
 
@@ -21,6 +21,20 @@ VERSION = "0.2.0"
 REQUIREMENTS = "ae2f4f6210fd729e2e318edd5bbfa31a43cee0bc608e48052fa26dbf1d939b57"
 REVISION = "2026-07-28"
 REPORT = ROOT / "build/server-conformance.json"
+
+
+# Separate local regression checks. Never add these to the pinned score.
+SCHEMA_PROBE = "json-schema-2020-12"
+HEADER_PROBE = "http-custom-header-server-validation"
+PROBES = {
+    SCHEMA_PROBE: Counter(["json-schema-2020-12-tool-found", "json-schema-2020-12-$schema",
+                           "json-schema-2020-12-$defs", "json-schema-2020-12-additionalProperties",
+                           "sep-2106-composition-keywords-preserved", "sep-2106-conditional-keywords-preserved",
+                           "sep-2106-anchor-keyword-preserved", "wire-schema-valid"]),
+    HEADER_PROBE: Counter({"sep-2243-server-decode-base64": 1, "sep-2243-server-reject-invalid-param-chars": 2,
+                           "sep-2243-server-validate-param-match": 3, "sep-2243-server-reject-param-mismatch": 3,
+                           "wire-schema-valid": 1}),
+}
 
 
 def digest(data):
@@ -43,6 +57,7 @@ def requirements(role="server"):
     scored = re.findall(r"^  - ([\w-]+)$", spec.split("\nserver:\n")[1].split("\nclient:")[0], re.M)
     other = re.findall(r"^  - scenario: ([\w-]+)\n    leg: server$", spec, re.M)
     wire.require(len(scored) == 37 and len(other) == 13 and len(set(scored + other)) == 50)
+    wire.require(set(PROBES) <= set(other))
     return scored, other
 
 
@@ -59,7 +74,8 @@ def read_checks(directory, expected, *, client=False):
         clean = []
         for item in checks:
             wire.require(item["status"] in {"SUCCESS", "FAILURE", "WARNING", "SKIPPED", "INFO"}
-                         and re.fullmatch(r"[\w.-]+", item["id"]))
+                         and (re.fullmatch(r"[\w.-]+", item["id"])
+                              or (not client and match[1] == SCHEMA_PROBE and item["id"] in PROBES[SCHEMA_PROBE])))
             clean.append({"id": item["id"], "status": item["status"]})
         results[match[1]] = clean
     if set(expected) != results.keys():
@@ -72,25 +88,34 @@ def passed(checks):
     return "FAILURE" not in statuses and "SUCCESS" in statuses
 
 
-async def run(binary, expected, *, isolated=False):
-    pool = conformance_pool(binary)
+async def referee(url, expected, *, isolated=False, extension=False):
     selection = (["--spec-version", REVISION, "--scenario", expected[0]] if isolated
                  else ["--requirements", REVISION])
+    if extension:
+        # Extension scenarios are outside the CLI's dated core timeline.
+        wire.require(isolated and len(expected) == 1)
+        selection = ["--scenario", expected[0]]
     with tempfile.TemporaryDirectory() as tmp:
         output = Path(tmp) / "results"
-        async with serve(pool) as base:
-            child = await asyncio.create_subprocess_exec(
-                "node", str(PACKAGE / "dist/index.js"), "server", "--url", base + "/mcp",
-                *selection, "-o", str(output), cwd=tmp, stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL)
-            try:
-                code = await asyncio.wait_for(child.wait(), 90 if isolated else 480)
-            finally:
-                if child.returncode is None:
-                    child.kill()
-                    await child.wait()
-        wire.require(not pool.live and not pool.held and not pool.waiting)
-        return {"exit": code, "pool": dict(pool.counts), "checks": read_checks(output, expected)}
+        child = await asyncio.create_subprocess_exec(
+            "node", str(PACKAGE / "dist/index.js"), "server", "--url", url,
+            *selection, "-o", str(output), cwd=tmp, stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL)
+        try:
+            code = await asyncio.wait_for(child.wait(), 90 if isolated else 480)
+        finally:
+            if child.returncode is None:
+                child.kill()
+                await child.wait()
+        return {"exit": code, "checks": read_checks(output, expected)}
+
+
+async def run(binary, expected, *, isolated=False):
+    pool = conformance_pool(binary)
+    async with conformance_host(pool) as base:
+        result = await referee(base + "/mcp", expected, isolated=isolated)
+    wire.require(not pool.live and not pool.held and not pool.waiting)
+    return {**result, "pool": dict(pool.counts)}
 
 
 async def controls(binary):
@@ -111,7 +136,7 @@ async def controls(binary):
     wire.require(not pool.live and pool.counts["reclaimed_cursors"] == 1 and not pool.counts["busy"])
 
     profile = conformance_pool(binary)
-    async with serve(profile) as base:
+    async with conformance_host(profile) as base:
         remote = Remote(base)
         denied = await one(remote, request("prompts/get", name="test_prompt_with_embedded_resource",
                                            arguments={"resourceUri": "file:///unavailable"}))
@@ -152,7 +177,7 @@ async def retry_controls(binary):
 
     multi = "test_input_required_result_multiple_inputs"
     rejected = conformance_pool(binary)
-    async with serve(rejected) as base:
+    async with conformance_host(rejected) as base:
         remote = Remote(base)
         # Both referee probes start with unsolicited input. Neither can enter.
         orphan = challenge(await one(remote, call(1, inputResponses=accepted)))
@@ -179,7 +204,7 @@ async def retry_controls(binary):
     wire.require(not rejected.live and not rejected.counts["busy"] and not rejected.counts["entered"])
 
     redeemed = conformance_pool(binary)
-    async with serve(redeemed) as base:
+    async with conformance_host(redeemed) as base:
         remote = Remote(base)
         first = challenge(await one(remote, call(1)))
         second = challenge(await one(remote, call(2, requestState=first, inputResponses=wrong)))
@@ -191,7 +216,7 @@ async def retry_controls(binary):
     wire.require(not redeemed.live and not redeemed.counts["busy"] and redeemed.counts["entered"] == 1)
 
     batches = conformance_pool(binary)
-    async with serve(batches) as base:
+    async with conformance_host(batches) as base:
         remote = Remote(base)
         keys = ("user_name", "message", "folders")
         first = challenge(await one(remote, call(1, multi)), keys)
@@ -225,16 +250,55 @@ async def retry_controls(binary):
             "batch_and_race_entries": batches.counts["entered"]}
 
 
+async def contract_controls(binary):
+    """Go beyond discovery. Exercise both branches and the nested local reference."""
+    name = "json_schema_2020_12_tool"
+    email = {"email": "test@example.invalid"}
+    phone = {"contactMethod": "phone", "phone": "123", "address": {"city": "Example"}}
+    invalid = [{}, {"phone": "123"}, {**email, "contactMethod": "phone"},
+               {**phone, "address": {"city": 1}}, {**email, "unexpected": True}]
+    rejected = conformance_pool(binary)
+    async with conformance_host(rejected) as base:
+        remote = Remote(base)
+        for ident, args in enumerate(invalid, 1):
+            reply = await one(remote, request(ident=ident, name=name, arguments=args))
+            wire.require(reply["result"].get("isError") is True)
+    wire.require(not rejected.live and not rejected.counts["busy"] and not rejected.counts["entered"])
+
+    admitted = conformance_pool(binary)
+    async with conformance_host(admitted) as base:
+        remote = Remote(base)
+        await one(remote, request("tools/list"))
+        for ident, args in enumerate((email, phone), 2):
+            reply = await one(remote, request(ident=ident, name=name, arguments=args))
+            wire.require(reply["result"]["resultType"] == "complete" and not reply["result"].get("isError"))
+        # The client learned the header from the listing. Exercise UTF-8 on the wire.
+        msg = request(ident=4, name="test_custom_headers", arguments={"region": "Québec"})
+        wire.require("mcp-param-region" in remote.plans[msg["params"]["name"]])
+        reply = await one(remote, msg)
+        wire.require(reply["result"]["resultType"] == "complete" and not reply["result"].get("isError"))
+    wire.require(not admitted.live and not admitted.counts["busy"] and admitted.counts["entered"] == 3)
+    return {"invalid_calls": len(invalid), "rejected_entries": rejected.counts["entered"],
+            "admitted_entries": admitted.counts["entered"]}
+
+
+def probe_passed(result, name):
+    checks = result["checks"][name]
+    # Header cases reuse IDs. A set comparison would hide missing cases.
+    return (Counter(c["id"] for c in checks) == PROBES[name]
+            and all(c["status"] == "SUCCESS" for c in checks))
+
+
 def healthy(result, scored):
     return (result["exit"] == 0 and not result["pool"].get("busy")
             and all(passed(result["checks"][name]) for name in scored))
 
 
-def checked_runtime(runtime):
+def checked_runtime(runtime, *, extra=()):
     files = launch.checked_files(runtime.resolve())
     binary = files[launch.BINARY]
     inputs = json.loads(files["evidence/source.json"])
-    paths = ("tools/conformance.py", "tools/launch.py", "tools/referee/package-lock.json",
+    paths = (*extra, "tools/conformance.py", "tools/launch.py", "tools/referee/package-lock.json",
              "tools/referee/package.json", "tools/remote/requirements.txt",
              *(p.relative_to(ROOT).as_posix() for p in (ROOT / "tools/referee").glob("*.py")),
              *(p.relative_to(ROOT).as_posix() for p in (ROOT / "tools/remote").glob("*.py")))
@@ -253,12 +317,18 @@ async def main(runtime):
     scored, other = requirements()
     data.update(scored=scored, not_scored=other, cursor_control=await controls(binary))
     data["retry_control"] = await retry_controls(binary)
+    data["contract_control"] = await contract_controls(binary)
     shared = data["shared"] = await run(binary, scored + other)
     separate = data["isolated"] = {}
     for name in scored:
         separate[name] = await run(binary, [name], isolated=True)
         print(name, "shared", passed(shared["checks"][name]), "isolated",
               passed(separate[name]["checks"][name]), flush=True)
+    probes = data["unscored_isolated"] = {}
+    for name in PROBES:
+        probes[name] = await run(binary, [name], isolated=True)
+        print("Unscored", name, "shared", probe_passed(shared, name), "isolated",
+              probe_passed(probes[name], name), flush=True)
     REPORT.write_text(json.dumps(data, sort_keys=True, indent=2) + "\n")
     for mode in ("shared", "isolated"):
         def rows(name):
@@ -273,6 +343,9 @@ async def main(runtime):
     print("Details in build/server-conformance.json")
     if not healthy(shared, scored) or not all(healthy(separate[n], [n]) for n in scored):
         raise SystemExit("Server conformance check failed or encountered worker saturation")
+    for name, result in probes.items():
+        if not (healthy(result, [name]) and probe_passed(shared, name) and probe_passed(result, name)):
+            raise SystemExit(f"Unscored server regression in {name}")
 
 
 if __name__ == "__main__":

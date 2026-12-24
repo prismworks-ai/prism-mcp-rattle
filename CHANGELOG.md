@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.1.0-preview.23 · 2026-12-23
+
+This release includes the changes from local builds .17 through .22 below. Upgrading from .16 brings the [schema and header checks](docs/conformance.md#schema-and-custom-header-probes), stricter Base64 validation, [Tasks client polling](docs/compatibility.md#poll-a-task) and the optional protected Tasks host improvements. Use matching archives. Stop the old host and back up any existing Tasks database before opening it with this version.
+
+- Add an optional [FIFO scheduler](docs/compatibility.md#schedule-the-oldest-ready-task) to the Python Tasks host. Select the oldest eligible generation and claim it in one SQLite transaction. Preserve manual scheduling.
+- Add a queue table and triggers on first open. Keep the existing task row format. Final approval puts a task at the back of the ready queue.
+- Report aggregate wait times and exercise arrival order and expiry with a slow worker on protected HTTP. The Rattle executable matches local preview.22. All 102 reviewed Rattle declarations are unchanged since preview.16.
+
+## Local build · 0.1.0-preview.22
+
+- [Limit deferred workers](docs/compatibility.md#worker-limits-and-overload) to four by default. Configure one to eight per Python Tasks host. Excess scheduling attempts leave the queued generation intact.
+- Reserve dispatch capacity for polling and cancellation. Keep a worker slot until cleanup finishes. Stop admitting deferred work if a worker fails to close.
+- Exercise overload, cancellation and replacement with packaged workers over protected loopback HTTP. The Rattle executable, SQLite format and protocol methods are unchanged.
+
+## Local build · 0.1.0-preview.21
+
+- Supervise deferred worker startup and execution together. A committed cancellation blocks late results. A committed result survives a later cancellation.
+- Add [bounded shutdown](docs/compatibility.md#cancellation-and-shutdown) to the protected Python host. Stop new work, account for disconnected requests and wait for cleanup. Leave uncertain running claims for explicit reconciliation.
+- Exercise four real workers over loopback HTTPS and add twelve controlled race and timeout tests. The Rattle executable, wire methods and SQLite format are unchanged.
+
+## Local build · 0.1.0-preview.20
+
+- Add [owner-scoped recovery](docs/compatibility.md#recovery-and-expiry) to the optional Python Tasks host. Check the observed generation when resuming queued work. Reject insufficient approvals after a policy change.
+- Reclaim expired rows on database open and access, including interrupted claims. A fresh credential cannot extend a task's original lifetime.
+- Exercise six protected hosts on one SQLite file. Interrupt completion before commit, reconcile the observed result without replay and verify all four slots become reusable. The storage format and Rattle executable are unchanged.
+
+## Local build · 0.1.0-preview.19
+
+- Add [bounded polling](docs/compatibility.md#poll-a-task) to the optional Python Tasks client. Follow server poll hints and leave input, retries and cancellation under host control.
+- Reject unexpected task payloads and unsupported input requests. Accept both documented inline tool results and the tagged variant from the TypeScript server.
+- Run [eight client checks](docs/peer.md#tasks-client-interoperability) against SDK 2.6.0 over loopback HTTPS. Keep this report separate from the server and core results. The Rattle executable is unchanged.
+
+## Local build · 0.1.0-preview.18
+
+- Run [nine optional Tasks scenarios](docs/conformance.md#optional-tasks) against a separate protected server. All 44 checks pass locally. Tasks remains disabled on the core profile.
+- Support required tasks and atomic partial approvals in the [Python host](docs/compatibility.md#choose-the-task-policy). Retain unanswered keys across restarts. Ignore stale keys and reject malformed batches.
+- Use matching archives. Drain multi-question jobs before downgrading. Allow 225 seconds for SDK compilation on emulated Linux amd64.
+
+## Local build · 0.1.0-preview.17
+
+- Register a Draft 2020-12 contact tool and a string header mirror on the synthetic HTTP profile. The [two unscored probes](docs/conformance.md#schema-and-custom-header-probes) now run against shared and isolated hosts. The official scenario counts are unchanged.
+- Verify valid and invalid tool calls independently of listing. Require all expected checks, including repeated header check IDs, and preserve the two keyword IDs containing `$`.
+- Reject noncanonical Base64 in [mirrored headers](docs/remote.md#custom-header-values) before worker dispatch across supported Python versions. Use matching source and runtime archives. The stock catalog and all 102 public declarations are unchanged.
+
 ## 0.1.0-preview.16 · 2026-12-23
 
 - [Handle missing input](docs/interactions.md#retry-with-a-fresh-request-id) by issuing a replacement challenge after fresh admission. Discard incomplete batches and count attempts against the original limits.

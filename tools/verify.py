@@ -61,7 +61,7 @@ echo "$COMPILER  /opt/rattle/bin/rattle" | sha256sum -c -
 COMPILE = f"""
 mkdir /tmp/work
 tar -xf - -C /tmp/work
-timeout -k 5s 180s rattle-run --threads 2 --proved --name {TARGET} --build-only -o /tmp/example /tmp/work
+timeout -k 5s 225s rattle-run --threads 2 --proved --name {TARGET} --build-only -o /tmp/example /tmp/work
 sha256sum /tmp/example
 """
 

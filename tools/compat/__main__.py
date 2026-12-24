@@ -167,15 +167,25 @@ async def run(args):
     if args.legacy_stdio:
         await serve_legacy(binary)
         return
+    drills = {}
     async with asyncio.timeout(120):
         await native(binary)
         if args.tasks:
+            from . import cancellation, fairness, overload, recovery
             await durable(binary)
+            drills["recovery"] = await recovery.check(binary)
+            print("Six protected Tasks hosts passed restart, interrupted commit, reconciliation and expiry.")
+            drills["cancellation"] = await cancellation.check(binary)
+            print("Protected cancellation and shutdown races passed. Four worker processes reaped.")
+            drills["overload"] = await overload.check(binary)
+            print("Deferred worker limit, queued overload, polling, cancellation and replacement passed.")
+            drills["fairness"] = await fairness.check(binary)
+            print("FIFO claim order, queue delay, cancellation and expiry under sustained arrivals passed.")
         if args.peer:
             await peers(runtime)
     digest = hashlib.sha256(binary).hexdigest()
     print("Runtime SHA-256", digest)
-    return digest
+    return digest, drills
 
 
 def main(args):
@@ -198,9 +208,9 @@ def main(args):
         result = unittest.TextTestRunner().run(tests)
         wire.require(result.wasSuccessful() and not result.skipped and result.testsRun)
         counts[group] = result.testsRun
-    digest = asyncio.run(run(args))
+    digest, drills = asyncio.run(run(args))
     wire.require(inputs() == snapshot)
-    report = {"executable_sha256": digest, "unit_tests": counts, "inputs": snapshot,
+    report = {"executable_sha256": digest, **drills, "unit_tests": counts, "inputs": snapshot,
               "pins": json.loads((ROOT / "tools/compat/pins.json").read_text()),
               "live": ["labels revision 1", "disabled paths", "roots, sampling and logging",
                        "protected tasks with SQLite", "official legacy client", "official legacy server"]}
@@ -211,7 +221,7 @@ def main(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("runtime", type=Path)
-    parser.add_argument("--tasks", action="store_true", help="include the protected SQLite Tasks example")
+    parser.add_argument("--tasks", action="store_true", help="include protected Tasks, recovery, cancellation, overload and FIFO drills")
     parser.add_argument("--peer", action="store_true", help="include both official legacy stdio peers")
     parser.add_argument("--legacy-stdio", action="store_true", help="serve the tools-only 2025-11-25 adapter")
     options = parser.parse_args()

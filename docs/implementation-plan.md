@@ -1,15 +1,42 @@
 # Implementation plan
 
-**[Research pre-release · preview.16](preview.md) · 2026-12-23.** The client and server passed all scored scenarios on the dedicated [HTTP profiles](conformance.md). The [schema review](schema/README.md#reference-differences) accounts for all 41 differences between the pinned references. The wire contract remains provisional. [API stability](stability.md), production use and publication are separate decisions.
+**[Public pre-release · preview.23](preview.md#verify-and-run-the-prebuilt-demo) · 2026-12-23.** The client and server passed all scored scenarios on the dedicated [HTTP profiles](conformance.md). The [schema review](schema/README.md#reference-differences) accounts for all 41 differences between the pinned references. The wire contract remains provisional. [API stability](stability.md), production use and publication are separate decisions.
 
 ## Next priorities
 
 | Order | Work | Acceptance check |
 | --- | --- | --- |
-| 1 | Investigate the unscored `json-schema-2020-12` and `http-custom-header-server-validation` probes. | Separate missing fixture capabilities from wire defects. Add a minimal regression test for each supported behavior and document any exclusions. |
-| 2 | Evaluate the nine unscored Tasks scenarios against the [optional Tasks profile](compatibility.md#defer-a-tool). | Record applicability and results per scenario. Keep Tasks disabled by default and report them separately from the core scores. |
+| 1 | Exercise Tasks storage contention and failure recovery. | Hold SQLite write locks across claim, cancellation and completion. Bound the wait, surface storage failures and prevent duplicate execution or silent loss after recovery. |
 
 Repeat the [shared and isolated server runs](conformance.md#what-the-server-runner-checks) and [client checks](conformance.md#run-the-client-scenarios) after fixes. Compare warnings, skips and unscored results as well as pass counts. The [stability review](stability.md#external-conformance-results) records the current baseline.
+
+## Completed Tasks queue fairness and expiry · preview.23
+
+The opt-in [FIFO scheduler](compatibility.md#schedule-the-oldest-ready-task) keeps a fixed number of consumers and orders each owner's ready generations in SQLite. With one of two workers held, the protected drill admitted five more jobs while older work waited. All ten eligible jobs were claimed in order. Cancelled and expired tasks had no handler entries. The [verification record](verification.md) explains the controlled clock and measured queue delay.
+
+## Completed bounded deferred workers and overload protection · preview.22
+
+The [optional Tasks host](compatibility.md#worker-limits-and-overload) reserves a worker before claim and releases it after cleanup. With two slots, ten of twelve simultaneous attempts stayed queued without consuming a generation. The protected drill checked control requests against a full store, cancellation during startup, reuse after cleanup and recovery on a new host. A separate dispatch test held six submissions and admitted a poll and a cancellation. These are per-host limits. Scheduling order remains under application control.
+
+## Completed Tasks cancellation and shutdown races · preview.21
+
+[Cancellation and shutdown](compatibility.md#cancellation-and-shutdown) now cover worker startup, active calls and completion. Twelve controlled tests exercise late replies, competing writes, worker timeouts, disconnected requests and repeated cancellation during cleanup. The protected drill ran four packaged workers. Startup cancellation prevented dispatch, execution cancellation stopped a waiting handler, a completed result survived cancellation and shutdown preserved an ambiguous running claim. All four processes exited.
+
+## Completed Tasks recovery and expiry · preview.20
+
+The [protected restart drill](compatibility.md#recovery-and-expiry) opens one local database from six successive hosts. Partial approvals survive, interrupted running claims require explicit reconciliation and terminal tasks stay terminal. The two approved jobs each entered the Rattle handler once. At the deadline all four slots were available. The host tests cover stale generations, owner isolation, stricter confirmation policies and expiry across all six stages. The drill uses a controlled store clock and synthetic calls.
+
+## Completed Tasks client interoperability · preview.19
+
+All [eight client checks](peer.md#tasks-client-interoperability) passed against the pinned TypeScript SDK 2.6.0 server on MCP 2026-07-28. The optional [Python polling helper](compatibility.md#poll-a-task) stops for human input, errors and local limits. The peer verified partial updates, identity isolation, terminal errors and cancellation. The in-memory peer remained alive while a fresh client resumed work. Server restart is a separate test.
+
+## Completed optional Tasks review · preview.18
+
+The [scenario matrix](conformance.md#optional-tasks) records nine applicable server scenarios with 44 successful checks and one excluded notification placeholder. The protected polling profile uses real SQLite transitions and Rattle workers. The [host policy](compatibility.md#choose-the-task-policy) now supports required tools and partial confirmations. The default profile still reports the same nine unscored failures. A negative control checks that offering the extension cannot enable it.
+
+## Completed schema and custom header review · preview.17
+
+Both unscored scenarios failed at discovery on preview.16. The synthetic profile now advertises a [Draft 2020-12 contact tool and an HTTP mirror](conformance.md#schema-and-custom-header-probes). Both pass on shared and isolated hosts. Invocation controls cover conditionals, a nested reference, invalid records, and a UTF-8 mirror. Strict decoding now rejects noncanonical padding consistently. The two local regression checks stay outside the frozen score. The nine remaining unscored server failures concern optional Tasks.
 
 ## Completed retry review · preview.16
 
@@ -82,15 +109,15 @@ Exit with all synchronous primitive pairs covered by positive and negative peer 
 
 ### P7 · Optional compatibility — requires relevant P5 and P6 features
 
-Implemented and exercised locally. The [compatibility guide](compatibility.md) covers the Rattle registry and standalone labels descriptor, opt-in roots, sampling and logging, durable polling Tasks on protected loopback HTTP and a separate 2025-11-25 tools adapter over stdio. The default driver advertises and dispatches none of these features. The [pins](../tools/compat/pins.json) and [checks](verification.md) are separate from the stock proof. Legacy HTTP, distributed scheduling and independent Tasks interoperability remain unqualified.
+Implemented and exercised locally. The [compatibility guide](compatibility.md) covers the Rattle registry and standalone labels descriptor, opt-in roots, sampling and logging, durable polling Tasks on protected loopback HTTP and a separate 2025-11-25 tools adapter over stdio. The default driver advertises and dispatches none of these features. The [pins](../tools/compat/pins.json) and [checks](verification.md) are separate from the stock proof. The [TypeScript Tasks peer](peer.md#tasks-client-interoperability) covers the optional Python client. Legacy HTTP, distributed scheduling and Tasks notifications remain unqualified.
 
 ### P8 · Stable API decision — requires P6 and evidence for all advertised features
 
-**Reviewed on 2026-12-23. Stability deferred.** The [coverage matrix, migration and maintenance policy](stability.md) track 21 wire names and 102 public declarations. Earlier builds matched across two local Docker engines on the same host. Previews .15 and .16 were checked on OrbStack. The bounded load and executable rollback drill passed. The original stock HTTP demo failed the external server requirements. The dedicated synthetic profile now has separate [results and limits](stability.md#external-conformance-results). The client runner passed all scored scenarios on the packaged loopback profile. Optional scenarios, an independent builder and proof review, supported-host qualification and sustained load and upgrade drills remain open. Production and release decisions are separate.
+**Reviewed on 2026-12-23. Stability deferred.** The [coverage matrix, migration and maintenance policy](stability.md) track 21 wire names and 102 public declarations. Earlier builds matched across two local Docker engines on the same host. Previews .15 through .17 ran on OrbStack. Preview.18 used OrbStack for verification and stdio peers, then a temporary Lima VM on the same host for packaging and HTTP checks. The bounded load and executable rollback drill passed. The original stock HTTP demo failed the external server requirements. The dedicated synthetic profile now has separate [results and limits](stability.md#external-conformance-results). The client runner passed all scored scenarios on the packaged loopback profile. Optional scenarios, an independent builder and proof review, supported-host qualification and sustained load and upgrade drills remain open. Production and release decisions are separate.
 
 ### P9 · Public research preview
 
-The [changelog](../CHANGELOG.md), [contributor guide](../CONTRIBUTING.md), [security policy](../SECURITY.md) and [code of conduct](../CODE_OF_CONDUCT.md) accompany the first public preview. The repository includes issue forms, pull request guidance and automated checks. The [next priorities](#next-priorities) track remaining work after preview.16. Follow the [release controls](operations.md#ci-and-release-controls) before publishing another version.
+The [changelog](../CHANGELOG.md), [contributor guide](../CONTRIBUTING.md), [security policy](../SECURITY.md) and [code of conduct](../CODE_OF_CONDUCT.md) accompany the first public preview. The repository includes issue forms, pull request guidance and automated checks. The [next priorities](#next-priorities) track remaining work after preview.23. Follow the [release controls](operations.md#ci-and-release-controls) before publishing another version.
 
 ## Definition of done for every change
 
